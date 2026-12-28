@@ -59,12 +59,12 @@ private struct VehicleProvider: TimelineProvider {
         let soc = max(startSOC, min(100, 100 - (100 - startSOC) * Double(left) / Double(initial)))
         let range = max(0, 18 + (soc - 27) * (11.0 / 14.0))
         return WidgetVehicleSnapshot(
-            batteryPercent: soc,
-            rangeKm: range,
+            batteryPercent: left > 0 ? soc : snapshot.batteryPercent,
+            rangeKm: left > 0 ? range : snapshot.rangeKm,
             odometerKm: snapshot.odometerKm,
             gear: snapshot.gear,
-            charging: left == 0 ? false : true,
-            chargeMinutesRemaining: left,
+            charging: snapshot.charging,
+            chargeMinutesRemaining: left > 0 ? left : nil,
             chargeSampleBatteryPercent: snapshot.chargeSampleBatteryPercent,
             chargeSampleTimestamp: snapshot.chargeSampleTimestamp,
             chargeInitialMinutes: snapshot.chargeInitialMinutes,
@@ -93,9 +93,9 @@ private struct VehicleWidgetView: View {
         entry.snapshot.rangeKm.map { "\(Int($0.rounded())) km" } ?? "— km"
     }
     private var isFresh: Bool {
-        guard let stamp = entry.snapshot.timestamp,
+        guard entry.snapshot.isConnected, let stamp = entry.snapshot.timestamp,
               let updated = parseDate(stamp) else { return false }
-        return entry.date.timeIntervalSince(updated) < 45
+        return (-5..<45).contains(entry.date.timeIntervalSince(updated))
     }
     private var remainingChargeTime: String? {
         guard entry.snapshot.charging == true,

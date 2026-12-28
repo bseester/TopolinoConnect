@@ -1,11 +1,5 @@
-# Topolino Mac CAN Monitor
+# Topolino Güç Dengesi BM
 
-SwiftUI/macOS monitor for CAN frames read from the ESP32 serial bridge. It displays the CAN-derived speed sample, freshness, decoded metrics, expected frame IDs, raw traffic and ESP diagnostic messages.
+Run `zsh build_mac_app.sh` from the project root to build the macOS app. Select **BM+ ile pasif izle**, confirm the vehicle is parked, choose a receive mode, then select the adapter.
 
-## Data path
-
-USB serial at 115200 baud → `Sources/MCP2515SerialMonitor.swift` → `Sources/AmiCANDecoder.swift` → `MacApp/TopolinoConnectMac.swift` UI. It sends no CAN/vehicle commands. Unknown frames and candidate interpretations should remain distinguishable from validated values.
-
-## Build and hardware test
-
-Open the shared Xcode project/scheme on a Mac with Xcode and macOS SDK. Connect the ESP USB data port, select its serial device and compare frame IDs/values against Android USB-OTG in the same conditions. A compile or parser test alone does not validate the physical CAN wiring or speed mapping. See [`../docs/DEBUG_AND_TESTING.md`](../docs/DEBUG_AND_TESTING.md).
+The monitor shares the BM+ connection, CAN decoder and session calculations with iOS. **Tüm CAN** includes VIN, gear and range when the vehicle broadcasts them. **Hız + güç** focuses on frames `0x580` and `0x581`. Raw frames are saved locally as JSONL.

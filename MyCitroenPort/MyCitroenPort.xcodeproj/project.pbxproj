@@ -18,6 +18,9 @@
 		D4A50086D36B2E6F9A17BC46 /* WidgetSnapshotStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE5636C8D645D44E859617C3 /* WidgetSnapshotStore.swift */; };
 		E8270B0573D95617DED6B4CC /* WidgetSnapshotStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE5636C8D645D44E859617C3 /* WidgetSnapshotStore.swift */; };
 		EDD32DF4CF7E7C7DB7D4F227 /* WatchSnapshotBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 87A35607CE6A0FC8E13CDDF8 /* WatchSnapshotBridge.swift */; };
+		7EFF3814C6FB7131E5C8B02E /* AmiCANDecoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = D8612727352E7107A8994735 /* AmiCANDecoder.swift */; };
+		BC13F761BBED42C91674831D /* BMCanConnection.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0524EA0320A3ED7079E926E /* BMCanConnection.swift */; };
+		73DC0B0078F806BC5AA7458C /* BMLiveMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6E02465E699BC9582317C6FC /* BMLiveMonitor.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -71,6 +74,9 @@
 		D644F5337082CF512E1CC16B /* WidgetExtension.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = WidgetExtension.entitlements; sourceTree = "<group>"; };
 		E4E86DF382766AC6FF22D0CB /* BLEModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BLEModel.swift; sourceTree = "<group>"; };
 		F66C17A9A2BE138C114E059A /* AndroidGatewayClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AndroidGatewayClient.swift; sourceTree = "<group>"; };
+		D8612727352E7107A8994735 /* AmiCANDecoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AmiCANDecoder.swift; sourceTree = "<group>"; };
+		B0524EA0320A3ED7079E926E /* BMCanConnection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BMCanConnection.swift; sourceTree = "<group>"; };
+		6E02465E699BC9582317C6FC /* BMLiveMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BMLiveMonitor.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -107,6 +113,9 @@
 			isa = PBXGroup;
 			children = (
 				E4E86DF382766AC6FF22D0CB /* BLEModel.swift */,
+				6E02465E699BC9582317C6FC /* BMLiveMonitor.swift */,
+				B0524EA0320A3ED7079E926E /* BMCanConnection.swift */,
+				D8612727352E7107A8994735 /* AmiCANDecoder.swift */,
 				F66C17A9A2BE138C114E059A /* AndroidGatewayClient.swift */,
 				87A35607CE6A0FC8E13CDDF8 /* WatchSnapshotBridge.swift */,
 				4B354E9E88566CAA3A5C8562 /* WatchVehicleSnapshot.swift */,
@@ -221,6 +230,9 @@
 			buildActionMask = 2147483647;
 			files = (
 				A78CA3FBD9993FD564A3A2B6 /* BLEModel.swift in Sources */,
+				73DC0B0078F806BC5AA7458C /* BMLiveMonitor.swift in Sources */,
+				BC13F761BBED42C91674831D /* BMCanConnection.swift in Sources */,
+				7EFF3814C6FB7131E5C8B02E /* AmiCANDecoder.swift in Sources */,
 				C61DA48F38A8D1E56E937BC2 /* AndroidGatewayClient.swift in Sources */,
 				77FAC777374FD880C89242EC /* MyCitroenPortApp.swift in Sources */,
 				EDD32DF4CF7E7C7DB7D4F227 /* WatchSnapshotBridge.swift in Sources */,

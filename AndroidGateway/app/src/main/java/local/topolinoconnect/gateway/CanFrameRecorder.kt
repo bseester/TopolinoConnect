@@ -16,6 +16,21 @@ object CanFrameRecorder {
     private val formatter = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss'Z'").withZone(ZoneOffset.UTC)
     @Volatile private var activeFile: File? = null
 
+    fun newBmCapture(context: Context): File = File(
+        File(context.applicationContext.filesDir, "captures"),
+        "bm-can-${formatter.format(Instant.now())}-${java.util.UUID.randomUUID().toString().take(8)}.jsonl"
+    )
+
+    fun recordBmBatch(file: File, frames: List<JSONObject>) {
+        val lines = frames.joinToString(separator = "\n", postfix = "\n") { it.toString() }
+        writer.execute {
+            runCatching {
+                file.parentFile?.mkdirs()
+                file.appendText(lines, Charsets.UTF_8)
+            }.onFailure { GatewayRuntime.gattFrameStatus = "BM kayıt dosyası yazılamadı" }
+        }
+    }
+
     fun record(context: Context, frame: JSONObject) {
         val snapshot = JSONObject(frame.toString())
         writer.execute {

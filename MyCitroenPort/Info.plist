@@ -19,12 +19,14 @@
 		<key>CFBundlePrimaryIcon</key>
 		<dict><key>CFBundleIconName</key><string>AppIcon</string></dict>
 	</dict>
+	<key>NSBluetoothAlwaysUsageDescription</key><string>Yakındaki vLinker BM+ adaptörüne bağlanıp araç CAN verisini sessizce okumak için Bluetooth erişimi gerekir.</string>
 	<key>UIAppFonts</key>
 	<array>
 		<string>assets/Citroen-Regular.ttf</string>
 		<string>assets/Citroen-Medium.ttf</string>
 		<string>assets/Citroen-Bold.ttf</string>
 	</array>
+	<key>UIBackgroundModes</key><array><string>bluetooth-central</string></array>
 	<key>UILaunchScreen</key><dict/>
 	<key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationPortrait</string><string>UIInterfaceOrientationPortraitUpsideDown</string><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string></array>
 	<key>UISupportedInterfaceOrientations~ipad</key><array><string>UIInterfaceOrientationPortrait</string><string>UIInterfaceOrientationPortraitUpsideDown</string><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string></array>

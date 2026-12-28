@@ -28,6 +28,7 @@ class TopolinoDashboardView(context: Context) : View(context) {
         set(value) { field = value; invalidate() }
     private var gear = "—"
     private var batteryPercent: Float? = null
+    private var batteryEstimated = false
     private var rangeKm: Float? = null
     private var odometerKm: Float? = null
     private var batteryPowerKw: Float? = null
@@ -38,14 +39,21 @@ class TopolinoDashboardView(context: Context) : View(context) {
     fun refreshFromRuntime() {
         val can = GatewayRuntime.espCan
         gear = can?.optString("gear")?.takeIf { !it.isNullOrBlank() && it != "null" && it != "NA" } ?: "—"
-        batteryPercent = can?.number("batteryPercent")?.takeIf { it in 0f..100f }
+        val liveBattery = can?.number("batteryPercent")?.takeIf { it in 0f..100f }
+        val chargeEstimate = ClassicRangeEstimateStore.estimate(context)
+        val charging = can?.optBoolean("charging") == true
+        val projectedBattery = chargeEstimate?.takeIf { charging && it.isChargingProjection }
+        batteryPercent = projectedBattery?.batteryPercent?.toFloat() ?: liveBattery
+            ?: chargeEstimate?.batteryPercent?.toFloat()
+        batteryEstimated = projectedBattery != null
         val liveRange = can?.number("rangeKm")?.takeIf { it > 0f }
-        val useLiveRange = GatewayRuntime.hasFreshTelemetry() && can?.optBoolean("canLive", true) == true && liveRange != null
-        val classicRange = ClassicRangeEstimateStore.estimate(context)
-        rangeKm = if (useLiveRange) liveRange else classicRange?.rangeKm?.toFloat() ?: liveRange
-        rangeEstimated = !useLiveRange && classicRange != null
+        val useLiveRange = GatewayRuntime.hasFreshTelemetry() && can?.optBoolean("canLive", true) == true &&
+            !charging && liveRange != null
+        rangeKm = if (useLiveRange) liveRange else chargeEstimate?.rangeKm?.toFloat() ?: liveRange
+        rangeEstimated = if (useLiveRange) can?.optBoolean("rangeEstimated") == true else chargeEstimate != null
         odometerKm = can?.number("odometerKm")?.takeIf { it >= 0f }
         batteryPowerKw = can?.number("batteryPowerKw")?.takeIf { can.optBoolean("canLive", true) }
+
         invalidate()
     }
 
@@ -147,14 +155,15 @@ class TopolinoDashboardView(context: Context) : View(context) {
         text(canvas, gear, 600f, 318f, 82f, 0xFFF3F6F7.toInt(), Paint.Align.CENTER, bold = true)
         text(canvas, "VİTES", 600f, 357f, 18f, 0xFFAEB9BD.toInt(), Paint.Align.CENTER)
         text(canvas, "ANLIK GÜÇ DENGESİ", 600f, 402f, 14f, 0xFF8E9A9E.toInt(), Paint.Align.CENTER, spacing = 1.2f)
+
     }
 
     private fun drawBottomInformation(canvas: Canvas) {
         val y = 535f
         text(canvas, odometerKm?.let { "%.0f km".format(it) } ?: "— km", 245f, y, 24f, 0xFFD5DEE0.toInt(), Paint.Align.CENTER)
         text(canvas, "ODO", 245f, y + 24f, 13f, 0xFF819095.toInt(), Paint.Align.CENTER, spacing = 1f)
-        text(canvas, batteryPercent?.let { "${it.toInt()}%" } ?: "—%", 600f, y, 25f, 0xFFD5DEE0.toInt(), Paint.Align.CENTER)
-        text(canvas, "BATARYA", 600f, y + 24f, 13f, 0xFF819095.toInt(), Paint.Align.CENTER, spacing = 1f)
+        text(canvas, batteryPercent?.let { "${if (batteryEstimated) "≈ " else ""}${it.toInt()}%" } ?: "—%", 600f, y, 25f, 0xFFD5DEE0.toInt(), Paint.Align.CENTER)
+        text(canvas, if (batteryEstimated) "TAHMİNİ ŞARJ" else "BATARYA", 600f, y + 24f, 13f, 0xFF819095.toInt(), Paint.Align.CENTER, spacing = 1f)
         text(canvas, rangeKm?.let { "%.0f km".format(it) } ?: "— km", 955f, y, 24f, 0xFFD5DEE0.toInt(), Paint.Align.CENTER)
         text(canvas, if (rangeEstimated) "TAHMİNİ MENZİL" else "MENZİL", 955f, y + 24f, 13f, 0xFF819095.toInt(), Paint.Align.CENTER, spacing = 1f)
         canvas.drawLine(420f, 514f, 420f, 575f, p(0xFF283238.toInt(), 2f, Paint.Style.STROKE))

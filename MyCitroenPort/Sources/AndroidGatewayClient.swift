@@ -5,16 +5,21 @@ import Security
 struct AndroidGatewayEnvelope: Decodable {
     let status: String?
     let isStale: Bool?
-    let espTemperature: AndroidGatewayTemperature?
     let espCan: AndroidGatewayCANTelemetry?
 }
 
 struct AndroidGatewayCANTelemetry: Decodable {
+    let source: String?
+
+    var isBM: Bool { source?.hasPrefix("BM BLE") == true }
+
     let timestamp: String
     let canLive: Bool?
     let odometerKm: Double?
     let batteryPercent: Int?
+    let batteryPercentSampleAt: String?
     let rangeKm: Int?
+    let rangeEstimated: Bool?
     let voltageV: Double?
     let currentA: Double?
     let batteryPowerKw: Double?
@@ -37,6 +42,25 @@ struct AndroidGatewayCANTelemetry: Decodable {
     let gattFrameStatus: String?
     let canFrames: [AndroidGatewayCANFrame]?
     let isStale: Bool?
+
+    func liveChargeMinutes(at now: Date) -> Int? {
+        guard charging == true else { return nil }
+        return liveChargeSeconds(at: now).map { Int(ceil($0 / 60)) } ?? chargeMinutesRemaining
+    }
+
+    func liveChargeSeconds(at now: Date) -> Double? {
+        guard charging == true else { return nil }
+        if let frame = canFrames?.first(where: { $0.id.lowercased() == "0x582" }),
+           let timestamp = frame.timestamp.flatMap(GatewayTimestamp.parse),
+           (0...45).contains(now.timeIntervalSince(timestamp)) {
+            let bytes = frame.data.split(separator: " ").compactMap { UInt8($0, radix: 16) }
+            guard frame.extended != true, frame.dlc == 8, bytes.count == 8 else { return nil }
+            let seconds = Int(bytes[0]) | (Int(bytes[1]) << 8)
+            guard seconds <= 36_000 else { return nil }
+            return max(0, Double(seconds) - now.timeIntervalSince(timestamp))
+        }
+        return nil
+    }
 }
 
 struct AndroidGatewayCANFrame: Decodable, Identifiable {
@@ -50,9 +74,11 @@ struct AndroidGatewayCANFrame: Decodable, Identifiable {
 
 struct ESPChargeSnapshot: Codable {
     var timestamp: String
+    var socSampleTimestamp: String?
     var observedAt: Date
     var batteryPercent: Double
     var odometerKm: Double?
+    var measuredRangeKm: Double? = nil
     var gear: String?
     var chargeMinutesRemaining: Int?
     var chargePowerKw: Double?
@@ -76,25 +102,11 @@ struct ESPClassicChargeEstimate {
     let batteryPowerKw: Double?
 }
 
-struct AndroidGatewayTemperature: Decodable {
-    let celsius: Double
-    let timestamp: String
-    let rssi: Int?
-    let isStale: Bool?
-
-    var observedAt: Date? { GatewayTimestamp.parse(timestamp) }
-}
-
 private struct AndroidGatewayRoutes: Decodable {
     let trips: [VehicleTrip]
+    let deletedTripIDs: [String]?
     let lastParkedLocation: AndroidGatewayLocation?
     let lastParkedAt: String?
-}
-
-private struct AndroidGatewayRoutesUpload: Encodable {
-    let trips: [VehicleTrip]
-    let lastParkedLocation: TripLocationPoint?
-    let lastParkedAt: Date?
 }
 
 struct AndroidGatewayLocation: Decodable {
@@ -161,13 +173,16 @@ final class AndroidGatewayClient: ObservableObject {
     @Published private(set) var status = "Android ağ geçidi ayarlanmadı"
     @Published private(set) var isReachable = false
     @Published private(set) var lastFetchAt: Date?
-    @Published private(set) var latestTemperature: AndroidGatewayTemperature?
     @Published private(set) var latestEspCan: AndroidGatewayCANTelemetry?
     @Published private(set) var latestIsStale = false
     @Published private(set) var lastESPChargeSnapshot: ESPChargeSnapshot?
+    @Published private(set) var routeHistoryStatus = "Android rotaları bekleniyor"
 
     var liveEspCan: AndroidGatewayCANTelemetry? {
-        guard !latestIsStale, latestEspCan?.isStale != true else { return nil }
+        guard isEnabled, isReachable, !latestIsStale, let can = latestEspCan,
+              can.isStale != true, can.canLive != false || can.charging == true,
+              let observed = GatewayTimestamp.parse(can.timestamp),
+              (-5..<45).contains(Date().timeIntervalSince(observed)) else { return nil }
         return latestEspCan
     }
 
@@ -177,9 +192,8 @@ final class AndroidGatewayClient: ObservableObject {
     private let chargeSnapshotKey = "androidGateway.lastESPChargeSnapshot"
     private var pollTask: Task<Void, Never>?
     private weak var vehicle: VehicleStore?
+    private var routeFetchInFlight = false
     private var lastRoutesFetchAt: Date = .distantPast
-    private var didSeedRouteHistory = false
-    private var lastPushedRouteHistoryRevision: Int?
     // Aktif uygulamada veri yokken de 15 sn'de kontrol et; Android sonradan
     // paketi röleye yazarsa iPhone'un 5 dk beklemesini önler. GET yanıtı küçüktür.
     private let livePollInterval: UInt64 = 1_000_000_000
@@ -207,7 +221,10 @@ final class AndroidGatewayClient: ObservableObject {
         let elapsedMinutes = sample.charging ? max(0, date.timeIntervalSince(sample.observedAt) / 60) : 0
         let soc: Double
         let remaining: Int?
-        if sample.charging, let initialMinutes = sample.chargeMinutesRemaining, initialMinutes > 0 {
+        let projectionIsCurrent = sample.charging && sample.chargeMinutesRemaining.map {
+            elapsedMinutes <= Double($0 + 120)
+        } == true
+        if projectionIsCurrent, let initialMinutes = sample.chargeMinutesRemaining, initialMinutes > 0 {
             let elapsed = min(Double(initialMinutes), elapsedMinutes)
             soc = min(100, sample.batteryPercent + (100 - sample.batteryPercent) * elapsed / Double(initialMinutes))
             remaining = max(0, initialMinutes - Int(elapsedMinutes))
@@ -216,10 +233,10 @@ final class AndroidGatewayClient: ObservableObject {
             remaining = sample.charging ? sample.chargeMinutesRemaining : nil
         }
         let range = max(0, 18 + (soc - 27) * (11.0 / 14.0))
-        let estimatedCharging = sample.charging && (remaining.map { $0 > 0 } ?? true)
+        let estimatedCharging = sample.charging && projectionIsCurrent && (remaining.map { $0 > 0 } ?? true)
         return ESPClassicChargeEstimate(
             batteryPercent: soc,
-            rangeKm: range,
+            rangeKm: sample.measuredRangeKm ?? range,
             minutesRemaining: remaining,
             isCharging: estimatedCharging,
             sourceTimestamp: sample.timestamp,
@@ -259,7 +276,6 @@ final class AndroidGatewayClient: ObservableObject {
 
     func startPolling(vehicle: VehicleStore) {
         self.vehicle = vehicle
-        if lastPushedRouteHistoryRevision == nil { lastPushedRouteHistoryRevision = vehicle.routeHistoryRevision }
         guard isEnabled, !endpoint.isEmpty, !accessKey.isEmpty else { return }
         pollTask?.cancel()
         pollTask = Task { [weak self] in
@@ -286,7 +302,9 @@ final class AndroidGatewayClient: ObservableObject {
 
     private func fetchLatest() async {
         guard isEnabled else { return }
-        await fetchRouteHistory()
+        if !routeFetchInFlight && Date().timeIntervalSince(lastRoutesFetchAt) >= 25 {
+            Task { await fetchRouteHistory() }
+        }
         guard let url = latestURL() else {
             status = "Android API adresini kontrol et"
             isReachable = false
@@ -295,35 +313,39 @@ final class AndroidGatewayClient: ObservableObject {
         }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
         request.httpMethod = "GET"
-        request.setValue(accessKey, forHTTPHeaderField: "X-Topolino-Key")
+        let requestedKey = accessKey
+        request.setValue(requestedKey, forHTTPHeaderField: "X-Topolino-Key")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
+            guard !Task.isCancelled, isEnabled, accessKey == requestedKey, latestURL() == url else { return }
             guard let http = response as? HTTPURLResponse else { throw GatewayClientError.badResponse }
             lastFetchAt = Date()
             isReachable = true
             if http.statusCode == 204 {
                 latestIsStale = latestEspCan != nil
                 nextPollInterval = offlinePollInterval
-                status = "Röle yanıt veriyor · ESP CAN yayını bekleniyor"
+                status = "Röle yanıt veriyor · BM+ CAN yayını bekleniyor"
                 vehicle?.setGatewayState(connected: false)
                 return
             }
             guard http.statusCode == 200 else { throw GatewayClientError.http(http.statusCode) }
             let envelope = try JSONDecoder().decode(AndroidGatewayEnvelope.self, from: data)
-            latestTemperature = envelope.espTemperature
-            latestEspCan = envelope.espCan
-            latestIsStale = envelope.isStale ?? false
-            if let can = envelope.espCan {
+            let received = envelope.espCan.flatMap { $0.isBM ? $0 : nil }
+            if let received { latestEspCan = received }
+            latestIsStale = received == nil || (envelope.isStale ?? false)
+            if let can = received {
                 let observedAt = GatewayTimestamp.parse(can.timestamp)
-                latestIsStale = latestIsStale || (observedAt.map { Date().timeIntervalSince($0) >= 45 } ?? true)
-                if !latestIsStale || can.charging == true {
-                    persistChargeSnapshot(from: can, observedAt: observedAt ?? Date())
+                latestIsStale = latestIsStale || (observedAt.map { !(-5..<45).contains(Date().timeIntervalSince($0)) } ?? true)
+                let live = !latestIsStale && (can.canLive != false || can.charging == true)
+                if let observedAt, observedAt.timeIntervalSinceNow <= 5,
+                   can.canLive != false || can.charging == true {
+                    persistChargeSnapshot(from: can, observedAt: observedAt)
                 }
                 nextPollInterval = livePollInterval
-                status = latestIsStale ? "ESP CAN · Android’den son bilinen veri" : "ESP CAN · Android’den canlı veri alınıyor"
-                vehicle?.setGatewayState(connected: !latestIsStale)
-                if !latestIsStale, let observedAt {
+                status = !live ? "BM+ CAN · Android’den son bilinen veri" : "BM+ CAN · Android’den canlı veri alınıyor"
+                vehicle?.setGatewayState(connected: live)
+                if live, let observedAt {
                     vehicle?.acceptGatewayChargeSample(
                         charging: can.charging,
                         batteryPercent: can.batteryPercent.map(Double.init),
@@ -334,10 +356,11 @@ final class AndroidGatewayClient: ObservableObject {
                 }
             } else {
                 nextPollInterval = offlinePollInterval
-                status = envelope.status ?? "ESP CAN verisi bekleniyor · 15 sn sonra yeniden denenecek"
+                status = "BM+ CAN verisi bekleniyor · 15 sn sonra yeniden denenecek"
                 vehicle?.setGatewayState(connected: false)
             }
         } catch {
+            guard !Task.isCancelled, isEnabled, accessKey == requestedKey, latestURL() == url else { return }
             isReachable = false
             if latestEspCan != nil { latestIsStale = true }
             nextPollInterval = errorPollInterval
@@ -347,15 +370,28 @@ final class AndroidGatewayClient: ObservableObject {
     }
 
     private func persistChargeSnapshot(from can: AndroidGatewayCANTelemetry, observedAt: Date) {
-        if can.charging == true, let batteryPercent = can.batteryPercent {
-            if let existing = lastESPChargeSnapshot, existing.observedAt >= observedAt { return }
+        let existing = lastESPChargeSnapshot
+        if let existing, observedAt <= existing.observedAt { return }
+        if can.charging == true {
+            guard let batteryPercent = can.batteryPercent.map(Double.init) ?? existing?.batteryPercent else { return }
+            let minutes = can.liveChargeMinutes(at: observedAt)
+            let socSampleDate = can.batteryPercentSampleAt.flatMap(GatewayTimestamp.parse)
+            if let existing = lastESPChargeSnapshot, existing.charging {
+                // Repeated SOC and decreasing time belong to the same charge estimate.
+                if abs(existing.batteryPercent - batteryPercent) < 0.5,
+                   let initial = existing.chargeMinutesRemaining, initial > 0,
+                   minutes.map({ $0 <= initial + 5 }) ?? true { return }
+            } else if let socSampleDate, observedAt.timeIntervalSince(socSampleDate) > 12 * 60 * 60 {
+                return
+            }
             lastESPChargeSnapshot = ESPChargeSnapshot(
                 timestamp: can.timestamp,
+                socSampleTimestamp: can.batteryPercentSampleAt,
                 observedAt: observedAt,
-                batteryPercent: Double(batteryPercent),
+                batteryPercent: batteryPercent,
                 odometerKm: can.odometerKm,
                 gear: can.gear,
-                chargeMinutesRemaining: can.chargeMinutesRemaining,
+                chargeMinutesRemaining: minutes,
                 chargePowerKw: can.chargePowerKw,
                 voltageV: can.voltageV,
                 currentA: can.currentA,
@@ -363,13 +399,25 @@ final class AndroidGatewayClient: ObservableObject {
                 charging: true
             )
             saveChargeSnapshot()
-        } else if can.charging == false, var sample = lastESPChargeSnapshot {
-            // Preserve the last ESP reading captured while charging for offline
-            // SOC/range calculations, but stop its countdown after ESP confirms
-            // that charging ended.
-            sample.charging = false
-            sample.chargeMinutesRemaining = nil
-            lastESPChargeSnapshot = sample
+        } else {
+            if can.charging == nil, existing?.charging == true { return }
+            guard let soc = can.batteryPercent.map(Double.init) ?? existing?.batteryPercent else { return }
+            let range = can.rangeEstimated != true ? can.rangeKm.flatMap { $0 > 0 ? Double($0) : nil } : nil
+            lastESPChargeSnapshot = ESPChargeSnapshot(
+                timestamp: can.timestamp,
+                socSampleTimestamp: can.batteryPercentSampleAt ?? existing?.socSampleTimestamp,
+                observedAt: observedAt,
+                batteryPercent: soc,
+                odometerKm: can.odometerKm ?? existing?.odometerKm,
+                measuredRangeKm: range ?? existing?.measuredRangeKm,
+                gear: can.gear ?? existing?.gear,
+                chargeMinutesRemaining: nil,
+                chargePowerKw: nil,
+                voltageV: can.voltageV,
+                currentA: can.currentA,
+                batteryPowerKw: can.batteryPowerKw,
+                charging: false
+            )
             saveChargeSnapshot()
         }
     }
@@ -380,18 +428,46 @@ final class AndroidGatewayClient: ObservableObject {
         defaults.set(data, forKey: chargeSnapshotKey)
     }
 
-    private func fetchRouteHistory() async {
-        guard isEnabled, Date().timeIntervalSince(lastRoutesFetchAt) >= 25,
-              !endpoint.isEmpty, !accessKey.isEmpty,
-              let url = routeHistoryURL() else { return }
+    func refreshRouteHistoryNow() {
+        Task { await fetchRouteHistory(force: true) }
+    }
+
+    private func fetchRouteHistory(force: Bool = false) async {
+        guard isEnabled else {
+            routeHistoryStatus = "Android aktarımı kapalı · Diğer → Android araç telefonu ayarını aç"
+            return
+        }
+        guard !accessKey.isEmpty else {
+            routeHistoryStatus = "Android anahtarı eksik · erişim anahtarını iOS’a kaydet"
+            return
+        }
+        guard force || Date().timeIntervalSince(lastRoutesFetchAt) >= 25 else { return }
+        guard !endpoint.isEmpty, let url = routeHistoryURL() else {
+            routeHistoryStatus = "Rota alınamadı · Android röle adresi hatalı"
+            return
+        }
+        guard !routeFetchInFlight else { return }
+        routeFetchInFlight = true
+        defer { routeFetchInFlight = false }
         lastRoutesFetchAt = Date()
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
         request.httpMethod = "GET"
-        request.setValue(accessKey, forHTTPHeaderField: "X-Topolino-Key")
+        let requestedKey = accessKey
+        request.setValue(requestedKey, forHTTPHeaderField: "X-Topolino-Key")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
-            guard (response as? HTTPURLResponse)?.statusCode == 200 else { return }
+            guard isEnabled, accessKey == requestedKey, routeHistoryURL() == url else { return }
+            guard let http = response as? HTTPURLResponse else {
+                routeHistoryStatus = "Rota eşitleme başarısız · geçersiz sunucu yanıtı"
+                return
+            }
+            guard http.statusCode == 200 else {
+                routeHistoryStatus = http.statusCode == 401
+                    ? "Rota alınamadı · Android erişim anahtarını iOS’a aynen kopyala"
+                    : "Rota alınamadı · sunucu HTTP \(http.statusCode) döndürdü"
+                return
+            }
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .custom { decoder in
                 let container = try decoder.singleValueContainer()
@@ -402,18 +478,6 @@ final class AndroidGatewayClient: ObservableObject {
                 return date
             }
             let routes = try decoder.decode(AndroidGatewayRoutes.self, from: data)
-            if routes.trips.isEmpty, !didSeedRouteHistory,
-               let vehicle, !vehicle.savedTrips.isEmpty {
-                didSeedRouteHistory = true
-                await seedExistingRouteHistory(vehicle: vehicle)
-                return
-            }
-            if let vehicle,
-               let lastPushedRouteHistoryRevision,
-               vehicle.routeHistoryRevision != lastPushedRouteHistoryRevision {
-                await uploadCurrentRouteHistory(vehicle: vehicle)
-                return
-            }
             let parkedPoint: TripLocationPoint? = routes.lastParkedLocation.flatMap { remote in
                 guard let date = remote.observedAt else { return nil }
                 return TripLocationPoint(timestamp: date, latitude: remote.latitude, longitude: remote.longitude,
@@ -421,37 +485,17 @@ final class AndroidGatewayClient: ObservableObject {
                                          speedMetersPerSecond: max(0, remote.speedMetersPerSecond))
             }
             let parkedAt = routes.lastParkedAt.flatMap(GatewayTimestamp.parse)
-            vehicle?.replaceAndroidRouteData(trips: routes.trips, parkedLocation: parkedPoint, parkedAt: parkedAt)
+            vehicle?.replaceAndroidRouteData(trips: routes.trips,
+                                             deletedTripIDs: routes.deletedTripIDs ?? [],
+                                             parkedLocation: parkedPoint,
+                                             parkedAt: parkedAt)
+            let parkedText = parkedPoint == nil ? "park konumu yok" : "park konumu alındı"
+            routeHistoryStatus = "Android’den \(routes.trips.count) rota alındı · \(parkedText)"
         } catch {
-            // Route synchronization is independent from live vehicle telemetry.
-            // Keep the last locally mirrored history available while offline.
+            routeHistoryStatus = "Rota verisi çözümlenemedi · \(error.localizedDescription)"
         }
     }
 
-    private func seedExistingRouteHistory(vehicle: VehicleStore) async {
-        await uploadCurrentRouteHistory(vehicle: vehicle)
-    }
-
-    private func uploadCurrentRouteHistory(vehicle: VehicleStore) async {
-        guard let url = routeHistoryURL() else { return }
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
-        request.httpMethod = "PUT"
-        request.setValue(accessKey, forHTTPHeaderField: "X-Topolino-Key")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let payload = AndroidGatewayRoutesUpload(trips: vehicle.savedTrips,
-                                                 lastParkedLocation: vehicle.lastParkedLocation,
-                                                 lastParkedAt: vehicle.lastParkedAt)
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        guard let body = try? encoder.encode(payload) else { return }
-        request.httpBody = body
-        do {
-            let (_, response) = try await URLSession.shared.data(for: request)
-            if (response as? HTTPURLResponse)?.statusCode == 202 {
-                lastPushedRouteHistoryRevision = vehicle.routeHistoryRevision
-            }
-        } catch { }
-    }
 
     private static func connectionMessage(for error: Error) -> String {
         if case GatewayClientError.http(let code) = error {

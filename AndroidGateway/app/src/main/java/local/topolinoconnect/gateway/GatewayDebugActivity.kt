@@ -81,23 +81,19 @@ class GatewayDebugActivity : Activity() {
         val blePermissions = if (Build.VERSION.SDK_INT >= 31) {
             granted(Manifest.permission.BLUETOOTH_SCAN) && granted(Manifest.permission.BLUETOOTH_CONNECT)
         } else granted(Manifest.permission.ACCESS_FINE_LOCATION) && granted(Manifest.permission.ACCESS_COARSE_LOCATION)
-        val usbConnected = GatewayConfig.inputMode(this) == GatewayConfig.InputMode.USB_OTG &&
-            GatewayRuntime.status.contains("USB", ignoreCase = true)
         val ageMs = GatewayRuntime.lastTelemetryAt?.let {
             runCatching { java.time.Duration.between(Instant.parse(it), Instant.now()).toMillis() }.getOrNull()
         }
         report.text = buildString {
-            appendLine("Uygulama: Topolino Gateway 0.4.10")
+            appendLine("Uygulama: Topolino Gateway ${packageManager.getPackageInfo(packageName, 0).versionName}")
             appendLine("Android: ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
             appendLine("Cihaz: ${Build.MANUFACTURER} ${Build.MODEL}")
             appendLine("Seçili kaynak: ${when (GatewayConfig.inputMode(this@GatewayDebugActivity)) {
-                GatewayConfig.InputMode.BLUETOOTH -> "Bluetooth LE"
-                GatewayConfig.InputMode.USB_OTG -> "USB-OTG seri"
+                GatewayConfig.InputMode.VLINKER_BM -> "vLinker BM+ · Tüm CAN"
                 GatewayConfig.InputMode.NONE -> "Durduruldu / seçilmedi"
             }}")
             appendLine("Bluetooth izinleri: ${if (blePermissions) "verildi" else "eksik"}")
             appendLine("Bağlantı durumu: ${GatewayRuntime.status}")
-            appendLine("USB seri: ${if (usbConnected) "etkin" else "etkin değil / görünmüyor"}")
             appendLine("Son telemetri: ${ageMs?.let { "${it.coerceAtLeast(0) / 1000} sn önce" } ?: "henüz yok"}")
             appendLine("CAN kareleri: ${GatewayRuntime.canFrameCount} toplam · ${GatewayRuntime.resolvedFrameCount} çözülen · ${GatewayRuntime.unresolvedFrameCount} ham")
             appendLine("Kare kanalı: ${GatewayRuntime.gattFrameStatus}")

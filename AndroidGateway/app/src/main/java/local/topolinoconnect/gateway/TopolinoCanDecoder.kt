@@ -2,59 +2,9 @@ package local.topolinoconnect.gateway
 
 import java.time.Instant
 
-/** Decodes ESP advertisements and raw CAN using AmiTopolinoMacCAN's AmiCANDecoder mappings. */
+/** Decodes BM+ CAN using the established Topolino mappings. */
 object TopolinoCanDecoder {
-    fun decodeAdvertisement(bytes: ByteArray): VehicleSnapshot? {
-        val wireVersion = bytes.firstOrNull()?.toInt()?.and(0xff) ?: return null
-        val simulation = (wireVersion and 0x80) != 0
-        val version = wireVersion and 0x7f
-        if ((version == 1 && bytes.size != 20) || (version in 2..4 && bytes.size != 24) || version !in 1..4) return null
-        fun u8(i: Int) = bytes[i].toInt() and 0xff
-        fun u16(i: Int) = (u8(i) shl 8) or u8(i + 1)
-        fun u32(i: Int) = (u8(i).toLong() shl 24) or (u8(i + 1).toLong() shl 16) or
-            (u8(i + 2).toLong() shl 8) or u8(i + 3).toLong()
-        val speed = u8(1).takeUnless { it == 255 }?.toDouble()
-        val odometer = u32(2).takeUnless { it == 0xffffffffL }?.div(10.0)
-        val soc = u8(6).takeIf { it <= 100 }?.toDouble()
-        val range = u16(7).takeUnless { it == 0xffff }?.toDouble()
-        val voltage = u16(9).takeUnless { it == 0xffff }?.div(10.0)
-        val currentWord = u16(11)
-        val current = if (currentWord == 0x8000) null else (if (currentWord >= 0x8000) currentWord - 0x10000 else currentWord) / 10.0
-        val temp1 = bytes[15].toInt().takeUnless { it == -99 }?.toDouble()
-        val temp2 = bytes[16].toInt().takeUnless { it == -99 }?.toDouble()
-        val gear = when (u8(17)) { 0 -> "R"; 1 -> "N"; 2 -> "D"; else -> null }
-        val canLive = version < 3 || listOf(
-            speed, odometer, soc, range, voltage, current, temp1, temp2, gear,
-            u16(13).takeUnless { it == 0xffff }, u8(18).takeUnless { it == 255 },
-            u8(19).takeUnless { it == 255 }
-        ).any { it != null }
-        val chargeState = if (version >= 2) u8(20) else 255
-        val chargeMinutes = if (version >= 2) u16(21).takeUnless { it == 0xffff } else null
-        val chargePower = if (version >= 2) u8(23).takeUnless { it == 255 }?.div(10.0) else null
-        return VehicleSnapshot(
-            canLive = canLive,
-            speedKmh = speed,
-            odometerKm = odometer,
-            batteryPercent = soc,
-            rangeKm = range,
-            voltageV = voltage,
-            currentA = current,
-            batteryPowerKw = if (voltage != null && current != null) -voltage * current / 1000.0 else null,
-            battery12V = u16(13).takeUnless { it == 0xffff }?.div(10.0),
-            temperature1C = temp1,
-            temperature2C = temp2,
-            gear = gear,
-            ready = u8(18).takeUnless { it == 255 }?.let { it == 1 },
-            handbrake = u8(19).takeUnless { it == 255 }?.let { it == 1 },
-            charging = chargeState.takeUnless { it == 255 }?.let { it == 1 },
-            chargeMinutesRemaining = chargeMinutes,
-            chargePowerKw = chargePower,
-            simulation = simulation,
-            source = if (simulation) "ESP SIMÜLASYON TESTİ · FDE0 v$version" else "Topolino ESP CAN BLE · FDE0 v$version"
-        )
-    }
-
-    fun decodeFrame(identifier: Long, data: ByteArray, previous: VehicleSnapshot?, extended: Boolean = false): VehicleSnapshot? {
+    fun decodeFrame(identifier: Long, data: ByteArray, previous: VehicleSnapshot?, extended: Boolean = false, mergePrevious: Boolean = true): VehicleSnapshot? {
         if (extended) return null
         if (data.size < 2) return null
         fun u8(i: Int) = data[i].toInt() and 0xff
@@ -75,6 +25,7 @@ object TopolinoCanDecoder {
                     currentDbcCandidateA = dbcCurrentCandidate.takeIf { it.isFinite() && kotlin.math.abs(it) <= 700 },
                     voltageV = voltage,
                     powerSampleFresh = voltage != null && current != null,
+                    charging = current?.let { it > 0 && (u8(6) == 0x36 || u8(6) == 0x6c) },
                     // B5 is a verified SOC candidate only for B6=0x13.
                     // Charging layouts (B6=0x36/0x6C) use different fields.
                     batteryPercent = if (u8(6) == 0x13) u8(5).takeIf { it <= 100 }?.toDouble() else null,
@@ -95,10 +46,10 @@ object TopolinoCanDecoder {
                 val minutes = rawSeconds.takeIf { it <= 36_000 }?.div(60)
                 val current = previous?.currentA
                 val voltage = previous?.voltageV
-                VehicleSnapshot(canLive = true, charging = current?.let { it > 0 },
+                VehicleSnapshot(canLive = true,
                     chargeMinutesRemaining = minutes,
                     chargeTimeRawDbc = rawSeconds,
-                    chargePowerKw = if (current != null && voltage != null && current > 0) current * voltage / 1000.0 else null,
+                    chargePowerKw = if (previous?.charging == true && current != null && voltage != null) current * voltage / 1000.0 else null,
                     source = "Android raw CAN · 0x582")
             }
             0x593L -> {
@@ -122,7 +73,7 @@ object TopolinoCanDecoder {
                 val gearIndex = (((u8(1) and 1) shl 1) or ((u8(0) ushr 7) and 1))
                 val readyBits = u8(2) and 7
                 val ready = (u8(2) and 0x04) != 0
-                val range = (u8(0) and 0x7f).takeIf { it < 0x7f }?.toDouble()
+                val range = (u8(0) and 0x7f).takeIf { it in 1 until 0x7f }?.toDouble()
                 val readyValue = when (readyBits) { 0b101 -> true; 0b011 -> false; else -> null }
                 val readyText = when (readyValue) { true -> "Hazır"; false -> "Hazır değil"; null -> "Belirsiz ($readyBits)" }
                 VehicleSnapshot(canLive = true, gear = if (ready) arrayOf("R", "N", "D", "—")[gearIndex] else "—",
@@ -138,7 +89,41 @@ object TopolinoCanDecoder {
                 VehicleSnapshot(canLive = true, handbrake = value == 1, source = "Android raw CAN · 0x714")
             }
             else -> return null
-        }.copy(timestamp = Instant.now().toString())
-        return previous?.merge(patch) ?: patch
+        }.let { decoded ->
+            val observedAt = Instant.now().toString()
+            decoded.copy(
+                timestamp = observedAt,
+                batteryPercentSampleAt = decoded.batteryPercent?.let { observedAt }
+            )
+        }
+        return if (mergePrevious) previous?.merge(patch) ?: patch else patch
     }
+}
+
+/** Assembles the VIN locally from the Topolino CAN broadcast fragments. */
+internal class TopolinoVin {
+    private val order = listOf("0x712", "0x710", "0x711")
+    private val lengths = mapOf("0x712" to 3, "0x710" to 6, "0x711" to 8)
+    private data class Piece(val text: String, val time: Long)
+    private val pieces = mutableMapOf<String, Piece>()
+
+    fun accept(id: String, hex: String, timeMs: Long): String? {
+        val length = lengths[id] ?: return null
+        val words = hex.split(' ')
+        if (words.size != length || words.any { it.length != 2 }) return null
+        val text = buildString {
+            for (word in words) {
+                val char = word.toIntOrNull(16)?.toChar() ?: return null
+                if (char !in '0'..'9' && (char !in 'A'..'Z' || char in "IOQ")) return null
+                append(char)
+            }
+        }
+        pieces.entries.removeAll { (_, piece) -> kotlin.math.abs(timeMs - piece.time) > 5_000 }
+        if (pieces[id]?.let { it.text != text } == true) pieces.clear()
+        pieces[id] = Piece(text, timeMs)
+        if (pieces.size != order.size) return null
+        return order.joinToString("") { pieces.getValue(it).text }
+    }
+
+    fun reset() = pieces.clear()
 }

@@ -11,8 +11,8 @@ android {
         applicationId = "local.topolinoconnect.gateway"
         minSdk = 26
         targetSdk = 35
-        versionCode = 50
-        versionName = "0.4.10"
+        versionCode = 84
+        versionName = "0.4.44"
     }
 
     compileOptions {
@@ -26,7 +26,6 @@ android {
 }
 
 dependencies {
-    implementation("com.github.mik3y:usb-serial-for-android:3.8.1")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
 }

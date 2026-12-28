@@ -10,6 +10,10 @@ This is a separate SwiftUI test target for iPhone, WidgetKit, and Apple Watch. I
 - `Sources/WatchSnapshotBridge.swift`, `Sources/WatchVehicleSnapshot.swift`: shared snapshot handoff and watch model.
 - `WidgetExtension/`: home/lock-screen widget backed by the shared snapshot store.
 - `WatchApp/`: watch companion entry point and assets.
+
+## Route history
+
+Android Gateway is the location recorder. iOS reads and caches the authenticated Android route snapshot; it does not request iPhone location permission or collect a second route. The two apps merge routes by ID and sync deletion IDs so a route removed on either device stays removed after synchronization. Enable route recording and precise location on Android; routes sync to iOS when the relay and internet are available.
 - `project.yml`: XcodeGen project description; `MyCitroenPort.xcodeproj/` is the generated Xcode project.
 
 ## Build

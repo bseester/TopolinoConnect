@@ -14,7 +14,8 @@ object ClassicRangeEstimateStore {
         val batteryPercent: Double,
         val rangeKm: Double,
         val minutesRemaining: Int?,
-        val sourceTimestampMs: Long
+        val sourceTimestampMs: Long,
+        val isChargingProjection: Boolean
     ) {
         val ageMinutes: Int
             get() = max(0, ((System.currentTimeMillis() - sourceTimestampMs) / 60_000L).toInt())
@@ -23,6 +24,8 @@ object ClassicRangeEstimateStore {
     private const val PREFERENCES = "topolino_classic_range"
     private const val SAMPLE_KEY = "last_verified_esp_soc"
     private const val MAX_CAPTURE_AGE_MS = 24L * 60 * 60 * 1_000
+    private const val MAX_CHARGE_BASELINE_AGE_MS = 12L * 60 * 60 * 1_000
+    private const val CHARGE_PROJECTION_GRACE_MINUTES = 120
     private val seedWorker = Executors.newSingleThreadExecutor { task ->
         Thread(task, "topolino-range-seed").apply { isDaemon = true }
     }
@@ -44,9 +47,22 @@ object ClassicRangeEstimateStore {
         val previous = read(prefs.getString(SAMPLE_KEY, null))
 
         if (!trustedBatteryPercent || sample.batteryPercent == null) {
-            if (sample.charging == false && previous?.charging == true) {
-                val stopped = previous.json().put("charging", false).put("chargeMinutesRemaining", JSONObject.NULL)
-                prefs.edit().putString(SAMPLE_KEY, stopped.toString()).apply()
+            val now = System.currentTimeMillis()
+            if (sample.charging == true && previous != null && (!previous.charging || (previous.minutesRemaining ?: 0) <= 0) &&
+                (sample.chargeMinutesRemaining ?: 0) > 0 &&
+                now - previous.timestampMs in 0..MAX_CHARGE_BASELINE_AGE_MS) {
+                // Charging-layout SOC bytes are unverified on older ESP builds.
+                // Project from the last trusted value using the first charge
+                // countdown, and keep that baseline until a trusted SOC changes.
+                val started = previous.copy(
+                    timestampMs = now,
+                    charging = true,
+                    minutesRemaining = sample.chargeMinutesRemaining?.coerceIn(0, 600)
+                )
+                prefs.edit().putString(SAMPLE_KEY, started.json().toString()).apply()
+            } else if (sample.charging == false && previous?.charging == true) {
+                val stopped = previous.copy(charging = false, minutesRemaining = null)
+                prefs.edit().putString(SAMPLE_KEY, stopped.json().toString()).apply()
             }
             return
         }
@@ -55,6 +71,8 @@ object ClassicRangeEstimateStore {
         val soc = sample.batteryPercent.coerceIn(0.0, 100.0)
         val charging = sample.charging == true
         val minutes = sample.chargeMinutesRemaining?.coerceIn(0, 600)
+        if (charging && previous?.charging == true &&
+            kotlin.math.abs(previous.batteryPercent - soc) < 0.5 && (previous.minutesRemaining ?: 0) > 0) return
         val unchanged = previous != null &&
             kotlin.math.abs(previous.batteryPercent - soc) < 0.5 &&
             previous.charging == charging && previous.minutesRemaining == minutes
@@ -72,17 +90,20 @@ object ClassicRangeEstimateStore {
         val prefs = context.applicationContext.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
         val sample = read(prefs.getString(SAMPLE_KEY, null)) ?: return null
         val initialMinutes = sample.minutesRemaining?.takeIf { sample.charging && it > 0 }
-        val elapsed = initialMinutes?.let {
+        val elapsedMs = max(0L, nowMs - sample.timestampMs)
+        val projectionCurrent = initialMinutes != null &&
+            elapsedMs <= (initialMinutes + CHARGE_PROJECTION_GRACE_MINUTES) * 60_000L
+        val elapsed = initialMinutes?.takeIf { projectionCurrent }?.let {
             min(it.toDouble(), max(0.0, (nowMs - sample.timestampMs) / 60_000.0))
         } ?: 0.0
-        val soc = initialMinutes?.let {
+        val soc = initialMinutes?.takeIf { projectionCurrent }?.let {
             min(100.0, sample.batteryPercent + (100.0 - sample.batteryPercent) * elapsed / it)
         } ?: sample.batteryPercent
-        val remaining = initialMinutes?.let { max(0, it - elapsed.toInt()) }
+        val remaining = initialMinutes?.takeIf { projectionCurrent }?.let { max(0, it - elapsed.toInt()) }
         // Match the established Topolino classic estimate: 27% ≈ 18 km,
         // then scale linearly using the observed 27% / 18 km reference point.
         val range = max(0.0, 18.0 + (soc - 27.0) * (11.0 / 14.0))
-        return Estimate(soc, range, remaining, sample.timestampMs)
+        return Estimate(soc, range, remaining, sample.timestampMs, projectionCurrent)
     }
 
     private fun seedFromCapturesIfNeeded(context: Context) {

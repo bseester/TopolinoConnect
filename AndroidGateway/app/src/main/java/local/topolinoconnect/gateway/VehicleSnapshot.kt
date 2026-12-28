@@ -9,7 +9,9 @@ data class VehicleSnapshot(
     val speedKmh: Double? = null,
     val odometerKm: Double? = null,
     val batteryPercent: Double? = null,
+    val batteryPercentSampleAt: String? = null,
     val rangeKm: Double? = null,
+    val rangeEstimated: Boolean = false,
     val voltageV: Double? = null,
     val currentA: Double? = null,
     val currentDbcCandidateA: Double? = null,
@@ -39,7 +41,9 @@ data class VehicleSnapshot(
         speedKmh = newer.speedKmh ?: speedKmh,
         odometerKm = newer.odometerKm ?: odometerKm,
         batteryPercent = newer.batteryPercent ?: batteryPercent,
+        batteryPercentSampleAt = if (newer.batteryPercent != null) newer.batteryPercentSampleAt ?: newer.timestamp else batteryPercentSampleAt,
         rangeKm = newer.rangeKm ?: rangeKm,
+        rangeEstimated = if (newer.rangeKm != null) newer.rangeEstimated else rangeEstimated,
         voltageV = newer.voltageV ?: voltageV,
         currentA = newer.currentA ?: currentA,
         currentDbcCandidateA = newer.currentDbcCandidateA ?: currentDbcCandidateA,
@@ -55,9 +59,13 @@ data class VehicleSnapshot(
         ready = newer.ready ?: ready,
         handbrake = newer.handbrake ?: handbrake,
         charging = newer.charging ?: charging,
-        chargeMinutesRemaining = newer.chargeMinutesRemaining ?: chargeMinutesRemaining,
+        chargeMinutesRemaining = when {
+            newer.charging == false -> null
+            newer.chargeTimeRawDbc != null -> newer.chargeMinutesRemaining
+            else -> chargeMinutesRemaining
+        },
         chargeTimeRawDbc = newer.chargeTimeRawDbc ?: chargeTimeRawDbc,
-        chargePowerKw = newer.chargePowerKw ?: chargePowerKw,
+        chargePowerKw = if (newer.charging == false || newer.chargeTimeRawDbc != null) newer.chargePowerKw else chargePowerKw,
         simulation = newer.simulation,
         source = newer.source,
         readyStateText = newer.readyStateText ?: readyStateText,
@@ -69,7 +77,9 @@ data class VehicleSnapshot(
         .putNullable("speedKmh", speedKmh)
         .putNullable("odometerKm", odometerKm)
         .putNullable("batteryPercent", batteryPercent)
+        .putNullable("batteryPercentSampleAt", batteryPercentSampleAt)
         .putNullable("rangeKm", rangeKm)
+        .put("rangeEstimated", rangeEstimated)
         .putNullable("remainingRangeKm", rangeKm)
         .putNullable("voltageV", voltageV)
         .putNullable("currentA", currentA)
@@ -100,7 +110,9 @@ data class VehicleSnapshot(
             speedKmh = json.numberOrNull("speedKmh"),
             odometerKm = json.numberOrNull("odometerKm"),
             batteryPercent = json.numberOrNull("batteryPercent"),
+            batteryPercentSampleAt = json.stringOrNull("batteryPercentSampleAt"),
             rangeKm = json.numberOrNull("rangeKm"),
+            rangeEstimated = json.optBoolean("rangeEstimated", false),
             voltageV = json.numberOrNull("voltageV"),
             currentA = json.numberOrNull("currentA"),
             currentDbcCandidateA = json.numberOrNull("currentDbcCandidateA"),

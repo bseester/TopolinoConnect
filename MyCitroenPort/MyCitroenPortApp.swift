@@ -33,11 +33,12 @@ private extension Color {
 struct MyCitroenPortApp: App {
     @StateObject private var vehicle = VehicleStore.shared
     @StateObject private var gateway = AndroidGatewayClient()
+    @StateObject private var bm = BMLiveMonitor()
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
         WindowGroup {
-            MyCitroenShell(vehicle: vehicle, gateway: gateway)
+            MyCitroenShell(vehicle: vehicle, gateway: gateway, bm: bm)
                 .preferredColorScheme(.dark)
                 .onChange(of: scenePhase) { phase in
                     if phase == .active {
@@ -50,15 +51,107 @@ struct MyCitroenPortApp: App {
     }
 }
 
+private struct BMChargeTime {
+    let minutes: Int?
+    let isEstimated: Bool
+    let charging: Bool?
+    let projectedSOC: Double?
+    let direct: BMChargeReading?
+    let batteryPercent: Double?
+    let rangeKm: Double?
+
+    init(monitor: BMLiveMonitor, relay: AndroidGatewayCANTelemetry?,
+         snapshot: ESPChargeSnapshot?, estimate: ESPClassicChargeEstimate?, now: Date) {
+        direct = relay == nil && monitor.isConnected ? monitor.chargeReading.flatMap {
+            (0...30).contains(now.timeIntervalSince($0.observedAt)) ? $0 : nil
+        } : nil
+        charging = direct?.charging ?? relay?.charging
+        let rawRemaining = direct == nil ? relay?.liveChargeSeconds(at: now) : direct?.secondsRemaining(at: now)
+        let cachedRemaining = snapshot.flatMap { sample -> Double? in
+            guard sample.charging, let initial = sample.chargeMinutesRemaining, initial > 0 else { return nil }
+            return max(0, Double(initial) * 60 - max(0, now.timeIntervalSince(sample.observedAt)))
+        }
+        let remaining: Double?
+        if charging == false {
+            remaining = nil
+            isEstimated = false
+        } else if let rawRemaining {
+            remaining = rawRemaining
+            isEstimated = false
+        } else if direct != nil {
+            remaining = nil
+            isEstimated = false
+        } else if charging == true {
+            let reported = relay?.chargeMinutesRemaining.map { Double($0) * 60 }
+            // A relay can keep forwarding the same whole-minute reading between CAN samples.
+            // Continue the estimate from the original charge observation in that interval.
+            remaining = Self.estimatedRemaining(reported: reported, clock: cachedRemaining)
+            isEstimated = remaining != nil
+        } else {
+            remaining = estimate?.minutesRemaining.map { Double($0) * 60 }
+            isEstimated = remaining != nil
+        }
+        minutes = remaining.map { Int(ceil($0 / 60)) }
+        if charging == true, let remaining, let direct,
+           let startSOC = direct.batteryPercent, let startSeconds = direct.estimateDuration {
+            projectedSOC = Self.projectSOC(startSOC, initial: Double(startSeconds), remaining: remaining)
+        } else if direct == nil, charging == true, let remaining, let snapshot, snapshot.charging,
+                  let initial = snapshot.chargeMinutesRemaining {
+            projectedSOC = Self.projectSOC(snapshot.batteryPercent, initial: Double(initial) * 60, remaining: remaining)
+        } else {
+            projectedSOC = nil
+        }
+        if let relay {
+            batteryPercent = projectedSOC ?? relay.batteryPercent.map(Double.init) ?? estimate?.batteryPercent
+            let measuredRange = relay.rangeKm.flatMap { $0 > 0 ? Double($0) : nil }
+            rangeKm = relay.charging == true || relay.rangeEstimated == true
+                ? batteryPercent.map(estimatedRange(for:)) : measuredRange ?? batteryPercent.map(estimatedRange(for:))
+        } else if let direct {
+            batteryPercent = projectedSOC ?? direct.batteryPercent
+            rangeKm = batteryPercent.map(estimatedRange(for:))
+        } else {
+            batteryPercent = estimate?.batteryPercent
+            rangeKm = estimate?.rangeKm
+        }
+    }
+
+    private static func estimatedRemaining(reported: Double?, clock: Double?) -> Double? {
+        if let reported, let clock { return min(reported, clock) }
+        return reported ?? clock
+    }
+
+    private static func projectSOC(_ start: Double, initial: Double, remaining: Double) -> Double {
+        guard initial > 0 else { return start }
+        let progress = min(1, max(0, 1 - remaining / initial))
+        return start + (100 - start) * progress
+    }
+}
+
 private struct MyCitroenShell: View {
     @ObservedObject var vehicle: VehicleStore
     @ObservedObject var gateway: AndroidGatewayClient
+    @ObservedObject var bm: BMLiveMonitor
     @Environment(\.scenePhase) private var scenePhase
     @State private var selected = 0
     @State private var showChargeDetails = false
 
     private var activeCan: AndroidGatewayCANTelemetry? { gateway.liveEspCan }
     private var classicCharge: ESPClassicChargeEstimate? { gateway.classicChargeEstimate(at: vehicle.estimateNow) }
+    private var chargeTime: BMChargeTime {
+        BMChargeTime(monitor: bm, relay: activeCan, snapshot: gateway.lastESPChargeSnapshot, estimate: classicCharge, now: max(vehicle.estimateNow, Date()))
+    }
+    private var relayRecord: AndroidGatewayCANTelemetry? { gateway.latestEspCan }
+    private var offlineRelayRecord: AndroidGatewayCANTelemetry? { activeCan == nil ? relayRecord : nil }
+    private var displayedBatterySOC: Double? {
+        offlineRelayRecord?.batteryPercent.map(Double.init) ?? chargeTime.batteryPercent
+    }
+    private var displayedRangeKm: Double? {
+        offlineRelayRecord?.rangeKm.map(Double.init) ?? chargeTime.rangeKm
+    }
+    private var rangeIsEstimated: Bool {
+        if let record = offlineRelayRecord, record.rangeKm != nil { return record.rangeEstimated == true }
+        return chargeTime.charging == true || activeCan?.rangeEstimated == true || (activeCan?.rangeKm ?? 0) <= 0
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -77,10 +170,19 @@ private struct MyCitroenShell: View {
         }
         .onChange(of: vehicle.estimateNow) { _ in syncWidgetSnapshot() }
         .onChange(of: gateway.latestEspCan?.timestamp) { _ in syncWidgetSnapshot() }
+        .onChange(of: bm.chargeReading) { reading in
+            if let reading, gateway.liveEspCan == nil {
+                let stamp = ISO8601DateFormatter().string(from: reading.observedAt)
+                vehicle.acceptGatewayChargeSample(charging: reading.charging,
+                    batteryPercent: reading.batteryPercent, odometerKm: nil, timestamp: stamp, at: reading.observedAt)
+            }
+            syncWidgetSnapshot()
+        }
+        .onChange(of: bm.isConnected) { _ in syncWidgetSnapshot() }
         .onChange(of: vehicle.gatewayConnected) { _ in syncWidgetSnapshot() }
         .sheet(isPresented: $showChargeDetails) {
             NavigationStack {
-                ChargePage(vehicle: vehicle, gateway: gateway)
+                ChargePage(vehicle: vehicle, gateway: gateway, bm: bm)
                     .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Kapat") { showChargeDetails = false } } }
             }
              .preferredColorScheme(.dark)
@@ -89,19 +191,21 @@ private struct MyCitroenShell: View {
 
     private func syncWidgetSnapshot() {
         let can = activeCan
-        let fresh = can != nil
+        let direct = chargeTime.direct
+        let formatter = ISO8601DateFormatter()
+        let fresh = direct != nil || can != nil
         let snapshot = WidgetVehicleSnapshot(
-            batteryPercent: can?.canLive == false ? classicCharge?.batteryPercent : (can?.batteryPercent.map(Double.init) ?? classicCharge?.batteryPercent),
-            rangeKm: can?.canLive == false ? classicCharge?.rangeKm : (can?.rangeKm.map(Double.init) ?? classicCharge?.rangeKm),
-            odometerKm: can?.canLive == false ? classicCharge?.odometerKm : (can?.odometerKm ?? classicCharge?.odometerKm),
-            gear: can?.canLive == false ? nil : can?.gear,
-            charging: can?.charging ?? classicCharge?.isCharging,
-            chargeMinutesRemaining: can?.chargeMinutesRemaining ?? classicCharge?.minutesRemaining,
-            chargeSampleBatteryPercent: gateway.lastESPChargeSnapshot?.batteryPercent,
-            chargeSampleTimestamp: gateway.lastESPChargeSnapshot?.timestamp,
-            chargeInitialMinutes: gateway.lastESPChargeSnapshot?.chargeMinutesRemaining,
+            batteryPercent: displayedBatterySOC,
+            rangeKm: displayedRangeKm,
+            odometerKm: direct == nil ? (can?.odometerKm ?? classicCharge?.odometerKm) : nil,
+            gear: direct == nil && can?.canLive != false ? can?.gear : nil,
+            charging: chargeTime.charging ?? classicCharge?.isCharging,
+            chargeMinutesRemaining: chargeTime.minutes,
+            chargeSampleBatteryPercent: direct == nil ? gateway.lastESPChargeSnapshot?.batteryPercent : direct?.batteryPercent,
+            chargeSampleTimestamp: direct == nil ? gateway.lastESPChargeSnapshot?.timestamp : direct?.estimateStart.map { formatter.string(from: $0) },
+            chargeInitialMinutes: direct == nil ? gateway.lastESPChargeSnapshot?.chargeMinutesRemaining : direct?.estimateDuration.map { Int(ceil(Double($0) / 60)) },
             isConnected: fresh,
-            timestamp: can?.timestamp ?? gateway.lastESPChargeSnapshot?.timestamp
+            timestamp: direct.map { formatter.string(from: $0.observedAt) } ?? can?.timestamp ?? gateway.lastESPChargeSnapshot?.timestamp
         )
         WidgetSnapshotStore.save(snapshot)
         WatchSnapshotBridge.shared.publish(WatchVehicleSnapshot(
@@ -132,12 +236,15 @@ private struct MyCitroenShell: View {
             dashboard
                 .tabItem { Label("Araç", systemImage: "car.side.fill") }
                 .tag(0)
-            ChargePage(vehicle: vehicle, gateway: gateway)
+            ChargePage(vehicle: vehicle, gateway: gateway, bm: bm)
                 .tabItem { Label("Şarj", systemImage: "bolt.fill") }
                 .tag(1)
             AlertsPage(vehicle: vehicle, gateway: gateway)
                 .tabItem { Label("Araç durumu", systemImage: "checkmark.shield.fill") }
                 .tag(2)
+            BMDashboardPage(monitor: bm, gateway: gateway)
+                .tabItem { Label("BM+", systemImage: "cable.connector") }
+                .tag(4)
             MorePage(vehicle: vehicle, gateway: gateway)
                 .tabItem { Label("Diğer", systemImage: "ellipsis") }
                 .tag(3)
@@ -157,9 +264,14 @@ private struct MyCitroenShell: View {
                 Text("my FIAT").font(.system(size: 17, weight: .heavy, design: .rounded)).foregroundStyle(CitroenTheme.brand)
             }
             Spacer()
-            Label(vehicle.gatewayConnected ? "ESP bağlı" : "ESP bekleniyor",
-                  systemImage: vehicle.gatewayConnected ? "checkmark.circle.fill" : "clock.arrow.circlepath")
-                .font(.caption.bold()).foregroundStyle(vehicle.gatewayConnected ? CitroenTheme.brand : CitroenTheme.muted)
+            if selected == 4 {
+                Label("BM+ OBD", systemImage: "cable.connector")
+                    .font(.caption.bold()).foregroundStyle(CitroenTheme.brand)
+            } else {
+                Label(vehicle.gatewayConnected ? "BM+ bağlı" : "BM+ bekleniyor",
+                      systemImage: vehicle.gatewayConnected ? "checkmark.circle.fill" : "clock.arrow.circlepath")
+                    .font(.caption.bold()).foregroundStyle(vehicle.gatewayConnected ? CitroenTheme.brand : CitroenTheme.muted)
+            }
         }
         .padding(.horizontal, 18).padding(.top, 7).padding(.bottom, 4)
     }
@@ -182,7 +294,7 @@ private struct MyCitroenShell: View {
                         Spacer()
                         Circle().fill(vehicle.gatewayConnected ? CitroenTheme.brand : CitroenTheme.mutedLight)
                             .frame(width: 10, height: 10)
-                        Text(vehicle.gatewayConnected ? "Canlı ESP verisi" : "ESP bekleniyor")
+                        Text(vehicle.gatewayConnected ? "Canlı BM+ verisi" : "BM+ bekleniyor")
                             .font(.caption).foregroundStyle(.secondary)
                     }
 
@@ -228,7 +340,7 @@ private struct MyCitroenShell: View {
                                 .frame(width: 48, height: 48).background(CitroenTheme.brand.opacity(0.12), in: Circle())
                             VStack(alignment: .leading, spacing: 4) {
                                 Text("Şarj ve araç bilgisi").font(.custom("CitroenType-Bold", size: 16))
-                Text("Şarj: \(chargeStatus) · Kalan süre: \((activeCan?.chargeMinutesRemaining ?? classicCharge?.minutesRemaining).map(chargeMinutesText) ?? chargeDelayText)")
+                Text("Şarj: \(chargeStatus) · Kalan süre: \(chargeTime.minutes.map(chargeMinutesText) ?? chargeDelayText)")
                                     .font(.caption).foregroundStyle(.secondary).lineLimit(2)
                             }
                             Spacer(minLength: 0)
@@ -243,13 +355,13 @@ private struct MyCitroenShell: View {
                         Text("Araç bilgileri").font(.custom("CitroenType-Bold", size: 17))
                         HStack(spacing: 10) {
                             infoTile("Kilometre sayacı", value: odometerText, detail: "Son araç verisi")
-                            infoTile("Vites", value: activeCan?.gear ?? classicCharge?.gear ?? "—", detail: connectionLabel)
+                            infoTile("Vites", value: relayRecord?.gear ?? classicCharge?.gear ?? "—", detail: connectionLabel)
                         }
                         infoTile("Son veri", value: latestTimestamp, detail: vehicleDataSourceLabel)
                     }
 
                     if gateway.isEnabled {
-                        Label(vehicle.gatewayConnected ? "ESP CAN · Android’den canlı veri alınıyor" : "ESP CAN · son bilinen veri kullanılıyor",
+                        Label(vehicle.gatewayConnected ? "BM+ CAN · Android’den canlı veri alınıyor" : "BM+ CAN · son bilinen veri kullanılıyor",
                               systemImage: vehicle.gatewayConnected ? "checkmark.circle.fill" : "clock.arrow.circlepath")
                             .font(.footnote)
                             .foregroundStyle(vehicle.gatewayConnected ? CitroenTheme.brand : CitroenTheme.muted)
@@ -258,55 +370,37 @@ private struct MyCitroenShell: View {
                         if let can = activeCan {
                             if can.canLive != false {
                                 HStack(spacing: 10) {
-                                    infoTile("Batarya", value: can.batteryPercent.map { "\($0)%" } ?? "—", detail: "ESP CAN")
-                                    infoTile("Menzil", value: can.rangeKm.map { "\($0) km" } ?? "—", detail: "ESP CAN")
+                                    infoTile("Batarya", value: batteryText, detail: can.charging == true ? "BM+ şarj tahmini" : "BM+ CAN")
+                                    infoTile("Menzil", value: rangeText, detail: rangeIsEstimated ? "SOC’den yaklaşık" : "BM+ CAN")
                                 }
                                 HStack(spacing: 10) {
-                                    infoTile("Vites", value: can.gear ?? "—", detail: "ESP CAN")
-                                    infoTile("READY", value: can.ready.map { $0 ? "Hazır" : "Kapalı" } ?? "—", detail: "ESP CAN")
+                                    infoTile("Vites", value: can.gear ?? "—", detail: "BM+ CAN")
+                                    infoTile("READY", value: can.ready.map { $0 ? "Hazır" : "Kapalı" } ?? "—", detail: "BM+ CAN")
                                 }
                                 HStack(spacing: 10) {
-                                    infoTile("El freni", value: can.handbrake.map { $0 ? "Çekili" : "İndirilmiş" } ?? "—", detail: "ESP CAN")
-                                    infoTile("Çekiş gerilimi", value: can.voltageV.map { "\($0.formatted(.number.precision(.fractionLength(1)))) V" } ?? "—", detail: "ESP CAN")
+                                    infoTile("El freni", value: can.handbrake.map { $0 ? "Çekili" : "İndirilmiş" } ?? "—", detail: "BM+ CAN")
+                                    infoTile("Çekiş gerilimi", value: can.voltageV.map { "\($0.formatted(.number.precision(.fractionLength(1)))) V" } ?? "—", detail: "BM+ CAN")
                                 }
                                 HStack(spacing: 10) {
-                                    infoTile("Çekiş akımı", value: can.currentA.map { "\($0.formatted(.number.precision(.fractionLength(1)))) A" } ?? "—", detail: "ESP CAN")
-                                    infoTile("12 V akü", value: can.battery12V.map { "\($0.formatted(.number.precision(.fractionLength(1)))) V" } ?? "—", detail: "ESP CAN")
+                                    infoTile("Çekiş akımı", value: can.currentA.map { "\($0.formatted(.number.precision(.fractionLength(1)))) A" } ?? "—", detail: "BM+ CAN")
+                                    infoTile("12 V akü", value: can.battery12V.map { "\($0.formatted(.number.precision(.fractionLength(1)))) V" } ?? "—", detail: "BM+ CAN")
                                 }
                             }
                             HStack(spacing: 10) {
-                                infoTile("Şarj", value: can.charging.map { $0 ? "Şarj oluyor" : "Şarjda değil" } ?? "—", detail: "ESP CAN")
-                                infoTile("Doluma kalan", value: can.chargeMinutesRemaining.map(chargeMinutesText) ?? "—", detail: "ESP CAN")
+                                infoTile("Şarj", value: can.charging.map { $0 ? "Şarj oluyor" : "Şarjda değil" } ?? "—", detail: "BM+ CAN")
+                                infoTile("Doluma kalan", value: chargeTime.minutes.map(chargeMinutesText) ?? "—", detail: chargeTime.isEstimated ? "Tahmin" : "BM+ CAN")
                             }
                             if let power = can.chargePowerKw {
-                                infoTile("Şarj gücü", value: "\(power.formatted(.number.precision(.fractionLength(1)))) kW", detail: "ESP CAN")
+                                infoTile("Şarj gücü", value: "\(power.formatted(.number.precision(.fractionLength(1)))) kW", detail: "BM+ CAN")
                             }
                             if can.canLive != false, let power = can.batteryPowerKw {
                                 infoTile("Batarya akışı · işaret adayı", value: "\(power.formatted(.number.precision(.fractionLength(2)))) kW", detail: "Araçta doğrulanacak")
                                 PowerFlowMeter(powerKw: power)
                             }
                         }
-                        if let temperature = gateway.latestTemperature {
-                            HStack(spacing: 12) {
-                                Image(systemName: "thermometer.medium")
-                                    .font(.title3.weight(.semibold)).foregroundStyle(CitroenTheme.brand)
-                                    .frame(width: 42, height: 42)
-                                    .background(CitroenTheme.brand.opacity(0.12), in: Circle())
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text("Kabin sıcaklığı").font(.subheadline.bold())
-                                    Text(temperature.isStale == true ? "Son ölçüm · \(temperature.observedAt?.formatted(date: .omitted, time: .shortened) ?? "zaman bilinmiyor")" : "Android’den canlı ölçüm")
-                                        .font(.caption).foregroundStyle(.secondary)
-                                }
-                                Spacer(minLength: 0)
-                                Text("\(temperature.celsius.formatted(.number.precision(.fractionLength(1)))) °C")
-                                    .font(.custom("CitroenType-Bold", size: 21)).foregroundStyle(CitroenTheme.brand)
-                            }
-                            .padding(14)
-                            .background(CitroenTheme.surface, in: RoundedRectangle(cornerRadius: 18))
-                        }
                     } else {
                         Button { gateway.setEnabled(true, vehicle: vehicle) } label: {
-                            Label("ESP CAN Android ağ geçidini kullan", systemImage: "point.3.connected.trianglepath.dotted")
+                            Label("BM+ CAN Android ağ geçidini kullan", systemImage: "point.3.connected.trianglepath.dotted")
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.borderedProminent)
@@ -320,22 +414,32 @@ private struct MyCitroenShell: View {
         }
     }
 
-    private var batteryText: String { activeCan?.batteryPercent.map { "\($0)%" } ?? classicCharge.map { "≈ \(Int($0.batteryPercent.rounded()))%" } ?? "—%" }
-    private var rangeText: String { activeCan?.rangeKm.map { "\($0) km" } ?? classicCharge.map { "≈ \(Int($0.rangeKm.rounded())) km" } ?? "— km" }
+    private var batteryText: String {
+        guard let displayedBatterySOC else { return "—%" }
+        let charging = chargeTime.charging == true
+        let approximate = offlineRelayRecord?.batteryPercent == nil && (charging || activeCan?.batteryPercent == nil)
+        let value = displayedBatterySOC.formatted(.number.precision(.fractionLength(charging ? 1 : 0)))
+        return "\(approximate ? "≈ " : "")\(value)%"
+    }
+    private var rangeText: String {
+        guard let displayedRangeKm else { return "— km" }
+        let value = displayedRangeKm.formatted(.number.precision(.fractionLength(chargeTime.charging == true ? 1 : 0)))
+        return "\(rangeIsEstimated ? "≈ " : "")\(value) km"
+    }
     private var displayBatteryText: String {
         batteryText
     }
     private var displayRangeText: String {
         rangeText
     }
-    private var odometerText: String { activeCan?.odometerKm.map { "\($0.formatted(.number.precision(.fractionLength(0...1)))) km" } ?? classicCharge?.odometerKm.map { "≈ \($0.formatted(.number.precision(.fractionLength(0...1)))) km" } ?? "— km" }
+    private var odometerText: String { relayRecord?.odometerKm.map { "\($0.formatted(.number.precision(.fractionLength(0...1)))) km" } ?? classicCharge?.odometerKm.map { "≈ \($0.formatted(.number.precision(.fractionLength(0...1)))) km" } ?? "— km" }
     private var chargeStatus: String {
+        if chargeTime.charging == true { return "Şarj oluyor" }
+        if chargeTime.charging == false { return "Şarjda değil" }
         guard let can = activeCan else {
-            guard let classicCharge else { return "ESP verisi bekleniyor" }
-            return classicCharge.isCharging ? "Klasik hesap · son şarjdan beri" : "Son şarj ESP kaydı"
+            guard let classicCharge else { return "BM+ verisi bekleniyor" }
+            return classicCharge.isCharging ? "Klasik hesap · son şarjdan beri" : "Son BM+ kaydı"
         }
-        if can.charging == true { return "Şarj oluyor" }
-        if can.charging == false { return "Şarjda değil" }
         if can.ready == true { return "Hazır · \(can.gear ?? "?")" }
         return "Araç beklemede"
     }
@@ -343,17 +447,19 @@ private struct MyCitroenShell: View {
         minutes == 0 ? "Tamamlandı" : "\(minutes / 60) sa \(minutes % 60) dk"
     }
     private var chargeDelayText: String {
-        "ESP CAN süre bilgisi sağlamıyor"
+        "BM+ CAN süre bilgisi sağlamıyor"
     }
     private var connectionLabel: String {
-        if vehicle.gatewayConnected { return "ESP CAN · Android ağ geçidinden canlı veri" }
-        return classicCharge == nil ? "ESP CAN verisi bekleniyor" : "Son şarj ESP kaydı · klasik hesap"
+        if vehicle.gatewayConnected { return "BM+ CAN · Android ağ geçidinden canlı veri" }
+        return classicCharge == nil ? "BM+ CAN verisi bekleniyor" : "Son BM+ kaydı · klasik hesap"
     }
     private var vehicleDataSourceLabel: String {
-        activeCan != nil ? "ESP32 CAN · Android ağ geçidi" : classicCharge == nil ? "ESP CAN verisi bekleniyor" : "Şarj sırasında kaydedilen ESP verisi · tahmin"
+        if activeCan != nil { return "BM+ CAN · Android ağ geçidi" }
+        if relayRecord != nil { return "Röledeki son BM+ kaydı" }
+        return classicCharge == nil ? "BM+ CAN verisi bekleniyor" : "Android’den kaydedilen son BM+ verisi"
     }
     private var latestTimestamp: String {
-        guard let stamp = activeCan?.timestamp ?? classicCharge?.sourceTimestamp,
+        guard let stamp = relayRecord?.timestamp ?? classicCharge?.sourceTimestamp,
               let date = GatewayTimestamp.parse(stamp) else { return "Henüz kayıt yok" }
         return date.formatted(date: .abbreviated, time: .shortened)
     }
@@ -444,10 +550,10 @@ private struct MyCitroenShell: View {
                     efficiencyDetail(icon: "point.topleft.down.to.point.bottomright.curvepath", value: "\(summary.kmPerFullCharge.formatted(.number.precision(.fractionLength(0...1)))) km", title: "Tahmini tam dolu menzil")
                 }
                 HStack(spacing: 12) {
-                    Label("\(summary.tripCount) rota", systemImage: "map")
+                    Label("\(summary.tripCount)/\(summary.totalTripCount) rota", systemImage: "map")
                     Label("10 km’de %\(summary.percentPer10Km.formatted(.number.precision(.fractionLength(0...1))))", systemImage: "battery.50percent")
                 }.font(.system(size: 10, weight: .medium)).foregroundStyle(CitroenTheme.muted)
-                Text("Araç batarya ölçümlerinden tahmin · maliyet 5 TL/kWh varsayımıyla hesaplanır.")
+                Text("\(summary.measuredTripCount) batarya ölçümlü · \(summary.tripCount - summary.measuredTripCount) geçmiş ortalamadan tahmini · 5 TL/kWh")
                     .font(.system(size: 9)).foregroundStyle(CitroenTheme.muted).fixedSize(horizontal: false, vertical: true)
             } else {
                 HStack(spacing: 12) {
@@ -492,7 +598,7 @@ private struct MyCitroenShell: View {
                 infoTile("Sürüş", value: can.sessionTripDistanceKm.map { "\($0.formatted(.number.precision(.fractionLength(1)))) km" } ?? "—", detail: "Bu Android oturumu")
                 infoTile("Enerji", value: can.sessionEnergyOutKwh.map { "\($0.formatted(.number.precision(.fractionLength(2)))) kWh" } ?? "—", detail: "Bataryadan çıkış")
             }
-            Text("\(gateway.latestIsStale ? "Son alınan ESP verisi" : "ESP CAN canlı") · + çekiş/tüketim adayı · − bataryaya giriş/geri kazanım adayı")
+            Text("\(gateway.latestIsStale ? "Son alınan BM+ verisi" : "BM+ CAN canlı") · + çekiş/tüketim adayı · − bataryaya giriş/geri kazanım adayı")
                 .font(.caption2).foregroundStyle(CitroenTheme.muted)
         }
         .padding(15)
@@ -501,19 +607,19 @@ private struct MyCitroenShell: View {
 
     private func classicChargeCard(_ estimate: ESPClassicChargeEstimate) -> some View {
         VStack(alignment: .leading, spacing: 11) {
-            Label("Klasik hesap · son şarj ESP verisi", systemImage: "function")
+            Label("Klasik hesap · son şarj BM+ verisi", systemImage: "function")
                 .font(.caption.bold()).foregroundStyle(.orange)
             HStack(spacing: 10) {
-                infoTile("Batarya", value: "≈ \(Int(estimate.batteryPercent.rounded()))%", detail: "ESP şarj verisinden")
+                infoTile("Batarya", value: "≈ \(Int(estimate.batteryPercent.rounded()))%", detail: "BM+ şarj verisinden")
                 infoTile("Tahmini menzil", value: "≈ \(Int(estimate.rangeKm.rounded())) km", detail: "Klasik SOC hesabı")
             }
             HStack(spacing: 10) {
                 infoTile("Kalan şarj", value: estimate.minutesRemaining.map(chargeMinutesText) ?? "—", detail: estimate.isCharging ? "Süre hesabı" : "Şarj tamamlanmış")
-                infoTile("Şarj gücü", value: estimate.lastChargePowerKw.map { "\($0.formatted(.number.precision(.fractionLength(1)))) kW" } ?? "—", detail: "ESP’nin son şarj ölçümü")
+                infoTile("Şarj gücü", value: estimate.lastChargePowerKw.map { "\($0.formatted(.number.precision(.fractionLength(1)))) kW" } ?? "—", detail: "BM+’nin son şarj ölçümü")
             }
-            Text("Şarj sırasında kaydedilen ESP batarya yüzdesinden hesaplanır; yeni ESP verisi değildir.")
+            Text("Hesap, son şarj kaydındaki batarya yüzdesini kullanır.")
                 .font(.caption2).foregroundStyle(CitroenTheme.muted)
-            Text("ESP şarj kaydı: \(estimate.sourceTimestamp)")
+            Text("BM+ şarj kaydı: \(estimate.sourceTimestamp)")
                 .font(.caption2.monospaced()).foregroundStyle(CitroenTheme.muted)
         }
         .padding(15)
@@ -536,14 +642,14 @@ private struct MyCitroenShell: View {
         HStack(spacing: 12) {
             ZStack {
                 Circle().stroke(CitroenTheme.blueGrey.opacity(0.22), lineWidth: 5)
-                Circle().trim(from: 0, to: CGFloat(activeCan?.batteryPercent.map(Double.init) ?? classicCharge?.batteryPercent ?? 0) / 100)
+                Circle().trim(from: 0, to: CGFloat(displayedBatterySOC ?? 0) / 100)
                     .stroke(CitroenTheme.electric, style: StrokeStyle(lineWidth: 5, lineCap: .round))
                     .rotationEffect(.degrees(-90))
                 Image(systemName: "battery.100percent").font(.system(size: 17, weight: .semibold)).foregroundStyle(CitroenTheme.text)
             }.frame(width: 48, height: 48)
             VStack(alignment: .leading, spacing: 3) {
                             Text(displayBatteryText).font(.custom("CitroenType-Bold", size: 24)).foregroundStyle(CitroenTheme.brand)
-                Text(activeCan == nil ? "Son şarj ESP kaydı · hesap" : "ESP CAN batarya")
+                Text(activeCan == nil ? "Son BM+ kaydı · hesap" : "BM+ CAN batarya")
                     .font(.caption).foregroundStyle(CitroenTheme.muted)
             }
         }.frame(maxWidth: .infinity, alignment: .leading)
@@ -586,25 +692,32 @@ private struct MyCitroenShell: View {
 private struct ChargePage: View {
     @ObservedObject var vehicle: VehicleStore
     @ObservedObject var gateway: AndroidGatewayClient
+    @ObservedObject var bm: BMLiveMonitor
+    private var direct: BMChargeReading? { chargeTime.direct }
+    private var hasLiveCharge: Bool { direct != nil || can != nil }
+    private var chargeTime: BMChargeTime {
+        BMChargeTime(monitor: bm, relay: can, snapshot: gateway.lastESPChargeSnapshot, estimate: classicCharge, now: max(vehicle.estimateNow, Date()))
+    }
+    private var charging: Bool? { chargeTime.charging }
     private var can: AndroidGatewayCANTelemetry? { gateway.liveEspCan }
     private var classicCharge: ESPClassicChargeEstimate? { gateway.classicChargeEstimate(at: vehicle.estimateNow) }
     private var hasClassicFallback: Bool { classicCharge != nil }
     private var isOffline: Bool {
-        can == nil || gateway.latestIsStale || can?.isStale == true
+        !hasLiveCharge
     }
     private var chargeStatus: String {
-        if can?.charging == true { return "Şarj oluyor" }
-        if can?.charging == false { return "Şarjda değil" }
+        if charging == true { return "Şarj oluyor" }
+        if charging == false { return "Şarjda değil" }
         if can?.ready == true { return "Araç hazır" }
-        if let classicCharge { return classicCharge.isCharging ? "Son ESP şarj verisinden hesaplanıyor" : "Son şarj ESP kaydı" }
-        return "ESP şarj verisi bekleniyor"
+        if let classicCharge { return classicCharge.isCharging ? "Son BM+ şarj verisinden hesaplanıyor" : "Son BM+ kaydı" }
+        return "BM+ şarj verisi bekleniyor"
     }
     private var displayedChargeTime: String {
-        guard let minutes = can?.chargeMinutesRemaining ?? classicCharge?.minutesRemaining else { return "—" }
-        return minutes == 0 ? "Tamamlandı" : "\(minutes / 60) sa \(minutes % 60) dk"
+        guard let minutes = chargeTime.minutes else { return "—" }
+        return minutes == 0 ? "Dolum sonu bekleniyor" : "\(minutes / 60) sa \(minutes % 60) dk"
     }
-    private var displayedSOC: Double? { can?.batteryPercent.map(Double.init) ?? classicCharge?.batteryPercent }
-    private var displayedRange: Double? { can?.rangeKm.map(Double.init) ?? classicCharge?.rangeKm }
+    private var displayedSOC: Double? { chargeTime.batteryPercent }
+    private var displayedRange: Double? { chargeTime.rangeKm }
     var body: some View {
         TestPage(title: "Şarj", subtitle: "Batarya durumunu ve şarj tahminini takip edin") {
             VStack(alignment: .leading, spacing: 18) {
@@ -619,12 +732,12 @@ private struct ChargePage: View {
                             Image(systemName: "bolt.fill").font(.caption).foregroundStyle(CitroenTheme.brand)
                             Text(displayedSOC.map { "\(Int($0.rounded()))%" } ?? "—%")
                                 .font(.system(size: 25, weight: .bold, design: .rounded))
-                            Text(can == nil ? "SON ŞARJ" : "ESP CAN")
+                            Text(direct?.estimateStart != nil ? "TAHMİN" : (!hasLiveCharge ? "SON ŞARJ" : "BM+ CAN"))
                                 .font(.system(size: 9, weight: .bold)).tracking(1.1).foregroundStyle(CitroenTheme.muted)
                         }
                     }.frame(width: 108, height: 108)
                     VStack(alignment: .leading, spacing: 13) {
-                        Label(can == nil ? (hasClassicFallback ? "Son şarj ESP verisinden hesap" : "ESP verisi bekleniyor") : "ESP CAN canlı", systemImage: isOffline ? "clock" : "dot.radiowaves.left.and.right")
+                        Label(!hasLiveCharge ? (hasClassicFallback ? "Son şarj BM+ verisinden hesap" : "BM+ verisi bekleniyor") : "BM+ CAN canlı", systemImage: isOffline ? "clock" : "dot.radiowaves.left.and.right")
                             .font(.caption.bold()).foregroundStyle(isOffline ? Color.orange : CitroenTheme.brand)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(displayedRange.map { "≈ \(Int($0.rounded())) km" } ?? "Menzil bekleniyor").font(.title3.bold())
@@ -632,13 +745,13 @@ private struct ChargePage: View {
                         }
                         VStack(alignment: .leading, spacing: 2) {
                             Text(displayedChargeTime).font(.subheadline.bold())
-                            Text("Doluma kalan süre").font(.caption).foregroundStyle(CitroenTheme.muted)
+                            Text(chargeTime.isEstimated ? "Doluma kalan süre · tahmin" : "Doluma kalan süre").font(.caption).foregroundStyle(CitroenTheme.muted)
                         }
                     }
                 }
                 ProgressView(value: min(100, max(0, displayedSOC ?? 0)), total: 100).tint(CitroenTheme.brand)
                 HStack(spacing: 8) {
-                    Image(systemName: can?.charging == true ? "powerplug.fill" : "battery.0percent")
+                    Image(systemName: charging == true ? "powerplug.fill" : "battery.0percent")
                     Text(chargeStatus).font(.subheadline.weight(.semibold))
                     Spacer()
                     if isOffline && hasClassicFallback {
@@ -661,22 +774,22 @@ private struct ChargePage: View {
                     Image(systemName: isOffline ? "clock.fill" : "checkmark.circle.fill")
                         .foregroundStyle(isOffline ? .orange : CitroenTheme.brand)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(can == nil ? (hasClassicFallback ? "Son şarj sırasında kaydedilen ESP verisi kullanılıyor" : "ESP CAN verisi bekleniyor") : "Araçtan güncel ESP bilgisi alınıyor")
+                        Text(!hasLiveCharge ? (hasClassicFallback ? "Son şarj sırasında kaydedilen BM+ verisi kullanılıyor" : "BM+ CAN verisi bekleniyor") : "Araçtan güncel BM+ bilgisi alınıyor")
                             .font(.subheadline.bold()).foregroundStyle(CitroenTheme.text)
-                        Text(can.flatMap { GatewayTimestamp.parse($0.timestamp) }?.formatted(date: .abbreviated, time: .shortened)
+                        Text((direct?.observedAt ?? can.flatMap { GatewayTimestamp.parse($0.timestamp) })?.formatted(date: .abbreviated, time: .shortened)
                             ?? classicCharge?.sourceTimestamp ?? "Henüz araç verisi alınmadı")
                             .font(.caption).foregroundStyle(CitroenTheme.muted)
                     }
                     Spacer(minLength: 0)
                 }
-                if let can, let power = can.chargePowerKw {
+                if let power = direct.map({ $0.powerKw }) ?? can?.chargePowerKw {
                     valueRow("Anlık şarj gücü", value: "\(power.formatted(.number.precision(.fractionLength(1)))) kW")
                 }
-                if can == nil, let power = classicCharge?.lastChargePowerKw {
-                    valueRow("Şarj sırasında son ESP gücü", value: "\(power.formatted(.number.precision(.fractionLength(1)))) kW")
+                if !hasLiveCharge, let power = classicCharge?.lastChargePowerKw {
+                    valueRow("Şarj sırasında son BM+ gücü", value: "\(power.formatted(.number.precision(.fractionLength(1)))) kW")
                 }
                 if isOffline, hasClassicFallback {
-                    Text("ESP canlı değil. Batarya yüzdesi ve kalan süre son şarj ESP örneğinden; menzil klasik SOC formülünden hesaplanıyor.")
+                    Text("BM+ canlı değil. Batarya yüzdesi ve kalan süre son şarj kaydından; menzil klasik SOC formülünden hesaplanıyor.")
                         .font(.caption).foregroundStyle(CitroenTheme.muted)
                 }
             }
@@ -787,23 +900,23 @@ private struct AlertsPage: View {
         ]
     }
     var body: some View {
-        TestPage(title: "Araç durumları", subtitle: "ESP CAN üzerinden gelen anlık durum alanları") {
+        TestPage(title: "Araç durumları", subtitle: "BM+ CAN üzerinden gelen anlık durum alanları") {
             TestCard(title: "Bağlantı") {
-                Label(isStale ? "Son ESP kaydı gösteriliyor" : "ESP CAN canlı", systemImage: isStale ? "clock" : "checkmark.circle.fill")
+                Label(isStale ? "Son BM+ kaydı gösteriliyor" : "BM+ CAN canlı", systemImage: isStale ? "clock" : "checkmark.circle.fill")
                     .font(.subheadline.bold()).foregroundStyle(isStale ? .orange : CitroenTheme.brand)
                 Text(gateway.status).font(.caption).foregroundStyle(.secondary)
                 if let can { valueRow("Son paket", value: GatewayTimestamp.parse(can.timestamp)?.formatted(date: .abbreviated, time: .shortened) ?? can.timestamp) }
             }
-            TestCard(title: "ESP durum alanları") {
+            TestCard(title: "BM+ durum alanları") {
                 if checks.isEmpty {
                     if let classicCharge {
-                        valueRow("Son şarj ESP kaydı", value: classicCharge.sourceTimestamp)
+                        valueRow("Son BM+ kaydı", value: classicCharge.sourceTimestamp)
                         valueRow("Batarya", value: "≈ \(Int(classicCharge.batteryPercent.rounded()))%")
                         valueRow("Tahmini menzil", value: "≈ \(Int(classicCharge.rangeKm.rounded())) km")
-                        Text("ESP canlı değil; bu, son şarj ESP örneğinden hesaplanan tahmindir. Üretici arıza kodu değildir.")
+                        Text("BM+ canlı değil; bu, son şarj kaydından hesaplanan tahmindir. Üretici arıza kodu değildir.")
                             .font(.caption).foregroundStyle(.secondary)
                     } else {
-                        Text("ESP CAN durumu ve yerel klasik kayıt bekleniyor. Firmware arıza kodu göndermiyorsa burada gerçek arıza uyarısı üretilemez.")
+                        Text("BM+ CAN durumu ve yerel klasik kayıt bekleniyor. Firmware arıza kodu göndermiyorsa burada gerçek arıza uyarısı üretilemez.")
                             .font(.subheadline).foregroundStyle(.secondary)
                     }
                 } else {
@@ -835,11 +948,11 @@ private struct ServicePage: View {
         odometer.map { value in let r = value.truncatingRemainder(dividingBy: 20_000); return r < 0.05 ? 0 : 20_000 - r }
     }
     var body: some View {
-        TestPage(title: "Servis ve bakım", subtitle: "ESP CAN kilometre verisine göre yerel bakım hatırlatması") {
+        TestPage(title: "Servis ve bakım", subtitle: "BM+ CAN kilometre verisine göre yerel bakım hatırlatması") {
             TestCard(title: "Bakım eşiği · 20.000 km") {
-                valueRow("Kilometre", value: odometer.map { "\($0.formatted(.number.precision(.fractionLength(0...1)))) km\(gateway.liveEspCan == nil && classicCharge != nil ? " · son şarj ESP kaydı" : "")" } ?? "ESP verisi bekleniyor")
+                valueRow("Kilometre", value: odometer.map { "\($0.formatted(.number.precision(.fractionLength(0...1)))) km\(gateway.liveEspCan == nil && classicCharge != nil ? " · son şarj BM+ kaydı" : "")" } ?? "BM+ verisi bekleniyor")
                 valueRow("Kalan", value: remaining.map { $0 == 0 ? "Bakım zamanı" : "\(Int($0)) km" } ?? "—")
-                Text("Bu, MyFiat sunucu bakım planı değildir; son ESP CAN kilometresine göre yerel hatırlatmadır.")
+                Text("Bu, MyFiat sunucu bakım planı değildir; son BM+ CAN kilometresine göre yerel hatırlatmadır.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -856,7 +969,7 @@ private struct MorePage: View {
             List {
                 Section("Araç") {
                     NavigationLink { VehicleInfoPage(vehicle: vehicle, gateway: gateway) } label: { Label("Aracım", systemImage: "car.side") }
-                    NavigationLink { ParkedLocationPage(vehicle: vehicle) } label: { Label("Son park konumu", systemImage: "location") }
+                    NavigationLink { ParkedLocationPage(vehicle: vehicle, gateway: gateway) } label: { Label("Son park konumu", systemImage: "location") }
                     NavigationLink { AndroidGatewaySettingsPage(client: gateway, vehicle: vehicle) } label: {
                         Label("Android araç telefonu", systemImage: "antenna.radiowaves.left.and.right")
                     }
@@ -865,9 +978,9 @@ private struct MorePage: View {
                     NavigationLink { ServicePage(vehicle: vehicle, gateway: gateway) } label: { Label("Servis ve bakım", systemImage: "wrench.and.screwdriver") }
                 }
                 Section("Kayıtlar ve tanılama") {
-                    NavigationLink { TripsPage(vehicle: vehicle) } label: { Label("Yolculuklar ve rotalar · \(vehicle.savedTrips.count)", systemImage: "map") }
-                    NavigationLink { CANPage(gateway: gateway, vehicle: vehicle) } label: { Label("CAN verileri · ESP", systemImage: "waveform.path.ecg") }
-                    NavigationLink { DebugPage(vehicle: vehicle, gateway: gateway) } label: { Label("ESP tanılama · CAN çerçeveleri", systemImage: "ant +") }
+                    NavigationLink { TripsPage(vehicle: vehicle, gateway: gateway) } label: { Label("Yolculuklar ve rotalar · \(vehicle.savedTrips.count)", systemImage: "map") }
+                    NavigationLink { CANPage(gateway: gateway, vehicle: vehicle) } label: { Label("CAN verileri · BM+", systemImage: "waveform.path.ecg") }
+                    NavigationLink { DebugPage(vehicle: vehicle, gateway: gateway) } label: { Label("BM+ tanılama · CAN çerçeveleri", systemImage: "ant +") }
                 }
                 Section("Yardım") {
                     Link(destination: URL(string: "tel:4442255")!) { Label("Fiat yol yardım · 444 22 55", systemImage: "phone.fill") }
@@ -928,8 +1041,8 @@ private struct AndroidGatewaySettingsPage: View {
             }
 
             Section("Araç verisi") {
-                Label("ESP32 CAN → Android BLE → iOS rölesi", systemImage: "point.3.connected.trianglepath.dotted")
-                Text("Araç göstergeleri ESP32 CAN verisini Android ağ geçidinden alır.")
+                Label("BM+ → Android → iOS rölesi", systemImage: "point.3.connected.trianglepath.dotted")
+                Text("Araç göstergeleri BM+ CAN verisini Android ağ geçidinden alır.")
                     .font(.caption).foregroundStyle(.secondary)
             }
 
@@ -937,9 +1050,9 @@ private struct AndroidGatewaySettingsPage: View {
                 let hasFreshVehicleData = client.isReachable && client.latestEspCan != nil &&
                     !client.latestIsStale
                 Label(
-                    hasFreshVehicleData ? "ESP CAN · Android’den canlı veri alınıyor" :
-                        (client.latestEspCan != nil ? "ESP CAN · son bilinen veri" :
-                            (client.isReachable ? "Röleye ulaşılıyor · ESP verisi bekleniyor" : "Android rölesi bekleniyor")),
+                    hasFreshVehicleData ? "BM+ CAN · Android’den canlı veri alınıyor" :
+                        (client.latestEspCan != nil ? "BM+ CAN · son bilinen veri" :
+                            (client.isReachable ? "Röleye ulaşılıyor · BM+ verisi bekleniyor" : "Android rölesi bekleniyor")),
                     systemImage: hasFreshVehicleData ? "checkmark.circle.fill" :
                         (client.latestEspCan != nil ? "clock.arrow.circlepath" : "antenna.radiowaves.left.and.right")
                 )
@@ -968,7 +1081,7 @@ private struct AndroidGatewaySettingsPage: View {
             Section("Veri kullanımı") {
                 Text("Android, en son gerçek araç paketini internetteki röleye kaydeder. Yeni paket gelmezse iPhone son bilinen değeri gösterir ve eski veriyi canlı diye işaretlemez. Test HEX’leri ayrı bölümde kalır.")
                     .font(.caption).foregroundStyle(.secondary)
-                Text("Android telefon ESP32’den yeni CAN verisi aldığında bu röleye gönderir; araç çevrimdışıyken son alınan değerler saklanır. Röle adresi otomatik doldurulur. Android’deki erişim anahtarını bir kez girip kaydet; iki telefon farklı internet ağlarında olabilir.")
+                Text("Android telefon BM+’dan yeni CAN verisi aldığında bu röleye gönderir; araç çevrimdışıyken son alınan değerler saklanır. Röle adresi otomatik doldurulur. Android’deki erişim anahtarını bir kez girip kaydet; iki telefon farklı internet ağlarında olabilir.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -985,8 +1098,8 @@ private struct CANPage: View {
     @ObservedObject var vehicle: VehicleStore
 
     var body: some View {
-        TestPage(title: "CAN verileri", subtitle: "ESP CAN · Android araç telefonundan canlı aktarım") {
-            TestCard(title: "ESP CAN · tüm araç verileri") {
+        TestPage(title: "CAN verileri", subtitle: "BM+ CAN · Android araç telefonundan canlı aktarım") {
+            TestCard(title: "BM+ CAN · tüm araç verileri") {
                 HStack(spacing: 8) {
                     Image(systemName: vehicle.gatewayConnected ? "checkmark.circle.fill" : "point.3.connected.trianglepath.dotted")
                         .foregroundStyle(vehicle.gatewayConnected ? CitroenTheme.brand : CitroenTheme.mutedLight)
@@ -999,7 +1112,7 @@ private struct CANPage: View {
                 }
                 if !gateway.isEnabled {
                     Button { gateway.setEnabled(true, vehicle: vehicle) } label: {
-                        Label("ESP CAN veri bağlantısını etkinleştir", systemImage: "antenna.radiowaves.left.and.right")
+                        Label("BM+ CAN veri bağlantısını etkinleştir", systemImage: "antenna.radiowaves.left.and.right")
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
@@ -1067,7 +1180,7 @@ private struct CANPage: View {
                     }
                     TestCard(title: "Canlı CAN çerçeveleri · son \(can.canFrames?.count ?? 0)") {
                         valueRow("Toplam alınan", value: can.canFrameCount.map(String.init) ?? "—")
-                        valueRow("ESP çerçeve kanalı", value: can.gattFrameStatus ?? "Durum bilgisi yok")
+                        valueRow("BM+ çerçeve kanalı", value: can.gattFrameStatus ?? "Durum bilgisi yok")
                         if let frames = can.canFrames, !frames.isEmpty {
                             ForEach(frames) { frame in
                                 HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -1079,16 +1192,16 @@ private struct CANPage: View {
                                 .padding(.vertical, 2)
                             }
                         } else {
-                            Text("Ham CAN çerçeveleri için ESP’de güncel FDE1/FDE2 BLE firmware’i çalışmalı.")
+                            Text("Ham CAN çerçeveleri için BM+’de güncel FDE1/FDE2 BLE firmware’i çalışmalı.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }
                     valueRow("Son CAN paketi", value: GatewayTimestamp.parse(can.timestamp)?.formatted(date: .abbreviated, time: .standard) ?? can.timestamp)
-                    valueRow("Veri kaynağı", value: "ESP32 CAN · Android ağ geçidi")
+                    valueRow("Veri kaynağı", value: "BM+ CAN · Android ağ geçidi")
                     valueRow("Paket durumu", value: can.isStale == true || gateway.latestIsStale ? "Son bilinen veri · yeni paket bekleniyor" : "Güncel")
                 } else if let classicCharge = gateway.classicChargeEstimate(at: vehicle.estimateNow) {
-                    TestCard(title: "Klasik hesap · son şarj ESP kaydı") {
-                        valueRow("Şarj ESP örneği", value: classicCharge.sourceTimestamp)
+                    TestCard(title: "Klasik hesap · son şarj BM+ kaydı") {
+                        valueRow("Şarj BM+ örneği", value: classicCharge.sourceTimestamp)
                         valueRow("Batarya", value: "≈ \(Int(classicCharge.batteryPercent.rounded()))%")
                         valueRow("Tahmini menzil", value: "≈ \(Int(classicCharge.rangeKm.rounded())) km")
                         valueRow("Kalan şarj", value: classicCharge.minutesRemaining.map(chargeMinutesText) ?? "—")
@@ -1096,15 +1209,12 @@ private struct CANPage: View {
                         valueRow("Paket gerilimi", value: classicCharge.voltageV.map { "\($0.formatted(.number.precision(.fractionLength(1)))) V" } ?? "—")
                         valueRow("Paket akımı", value: classicCharge.currentA.map { "\($0.formatted(.number.precision(.fractionLength(1)))) A" } ?? "—")
                         valueRow("Kilometre", value: classicCharge.odometerKm.map { "\($0.formatted(.number.precision(.fractionLength(0...1)))) km" } ?? "—")
-                        Text("ESP canlı değil. Batarya yüzdesi ve menzil son şarj örneğinden, klasik menzil formülüyle hesaplandı.")
+                        Text("BM+ canlı değil. Batarya yüzdesi ve menzil son şarj örneğinden, klasik menzil formülüyle hesaplandı.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 } else {
-                    Text("ESP CAN verisi henüz gelmedi ve klasik yerel kayıt bulunamadı. Android araç telefonunda ağ geçidini başlat; kayıtlı sürüş verisi geldikçe klasik hesap da kullanılabilir.")
+                    Text("BM+ CAN verisi henüz gelmedi ve klasik yerel kayıt bulunamadı. Android araç telefonunda ağ geçidini başlat; kayıtlı sürüş verisi geldikçe klasik hesap da kullanılabilir.")
                         .font(.caption).foregroundStyle(.secondary)
-                }
-                if let temperature = gateway.latestTemperature {
-                    valueRow("Ortam sıcaklığı", value: "\(temperature.celsius.formatted(.number.precision(.fractionLength(1)))) °C · \(temperature.isStale == true ? "son ölçüm" : "canlı")")
                 }
             }
         }
@@ -1135,16 +1245,16 @@ private struct DebugPage: View {
     private var can: AndroidGatewayCANTelemetry? { gateway.latestEspCan }
     private var classicCharge: ESPClassicChargeEstimate? { gateway.classicChargeEstimate(at: vehicle.estimateNow) }
     var body: some View {
-        TestPage(title: "ESP tanılama", subtitle: "Android ağ geçidi, canlı CAN alanları ve ham çerçeveler") {
+        TestPage(title: "BM+ tanılama", subtitle: "Android ağ geçidi, canlı CAN alanları ve ham çerçeveler") {
             TestCard(title: "Bağlantı") {
                 valueRow("Ağ geçidi", value: gateway.status)
                 valueRow("Röle", value: gateway.isReachable ? "Erişilebilir" : "Erişilemiyor")
-                valueRow("ESP CAN", value: can == nil ? "Veri yok" : (gateway.latestIsStale ? "Son kayıt" : "Canlı"))
+                valueRow("BM+ CAN", value: can == nil ? "Veri yok" : (gateway.latestIsStale ? "Son kayıt" : "Canlı"))
                 valueRow("Son istek", value: gateway.lastFetchAt?.formatted(date: .omitted, time: .standard) ?? "—")
                 valueRow("CAN zaman damgası", value: can?.timestamp ?? "—")
             }
             if can == nil, let classicCharge {
-                TestCard(title: "Son şarj ESP örneği · klasik hesap") {
+                TestCard(title: "Son şarj BM+ örneği · klasik hesap") {
                     valueRow("Örnek zamanı", value: classicCharge.sourceTimestamp)
                     valueRow("Batarya", value: "≈ \(Int(classicCharge.batteryPercent.rounded()))%")
                     valueRow("Klasik menzil", value: "≈ \(Int(classicCharge.rangeKm.rounded())) km")
@@ -1171,7 +1281,7 @@ private struct DebugPage: View {
                         Divider()
                     }
                 } else {
-                    Text("Ham çerçeve yok. ESP firmware’inin FDE1/FDE2 çerçeve yayınını açtığını doğrula.")
+                    Text("Ham çerçeve yok. BM+ firmware’inin FDE1/FDE2 çerçeve yayınını açtığını doğrula.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -1181,9 +1291,16 @@ private struct DebugPage: View {
 
 private struct ParkedLocationPage: View {
     @ObservedObject var vehicle: VehicleStore
+    @ObservedObject var gateway: AndroidGatewayClient
     var body: some View {
-        TestPage(title: "Araç konumu", subtitle: "Son park noktası telefonun GPS’inden kaydedilir") {
+        TestPage(title: "Araç konumu", subtitle: "Android telefonun kaydettiği son park noktası") {
             TestCard(title: "Son park") {
+                HStack {
+                    Text(gateway.routeHistoryStatus).font(.caption).foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                    Button("Yenile") { gateway.refreshRouteHistoryNow() }
+                        .disabled(!gateway.isEnabled || gateway.accessKey.isEmpty)
+                }
                 if let point = vehicle.lastParkedLocation {
                     valueRow("Koordinat", value: String(format: "%.5f, %.5f", point.latitude, point.longitude))
                     valueRow("GPS doğruluğu", value: "±\(Int(point.horizontalAccuracyMeters.rounded())) m")
@@ -1204,7 +1321,7 @@ private struct ParkedLocationPage: View {
                         }
                     }
                 } else {
-                    Text("Park noktası henüz yok. Araç durduğunda GPS izni açıksa kaydedilir.")
+                    Text("Park noktası alınmadı. Android’de rota kaydını açıp son park konumunu eşitle; ardından Yenile’ye bas.")
                         .foregroundStyle(.secondary)
                 }
             }
@@ -1216,6 +1333,7 @@ private struct ParkedLocationPage: View {
 
 private struct TripsPage: View {
     @ObservedObject var vehicle: VehicleStore
+    @ObservedObject var gateway: AndroidGatewayClient
     @State private var tripToDelete: VehicleTrip?
     private var trips: [VehicleTrip] { vehicle.savedTrips.sorted { $0.startedAt > $1.startedAt } }
     private var totalDistance: Double {
@@ -1223,11 +1341,25 @@ private struct TripsPage: View {
     }
 
     var body: some View {
+        let historicalRate = chargeEfficiencySummary(for: trips)?.kWhPer100Km
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 VStack(alignment: .leading, spacing: 5) {
                     Text("Yolculukların").font(.custom("CitroenType-Bold", size: 26)).foregroundStyle(CitroenTheme.text)
                     Text("Sürüşlerin ve rotaların burada saklanır.").font(.subheadline).foregroundStyle(CitroenTheme.muted)
+                    HStack(spacing: 10) {
+                        Text(gateway.routeHistoryStatus)
+                            .font(.caption)
+                            .foregroundStyle(CitroenTheme.muted)
+                        Spacer(minLength: 0)
+                        Button {
+                            gateway.refreshRouteHistoryNow()
+                        } label: {
+                            Label("Yenile", systemImage: "arrow.clockwise")
+                                .font(.caption.bold())
+                        }
+                        .disabled(!gateway.isEnabled || gateway.accessKey.isEmpty)
+                    }
                 }
                 HStack(spacing: 10) {
                     routeOverviewMetric(icon: "point.topleft.down.to.point.bottomright.curvepath", value: "\(trips.count)", title: "Kayıtlı yolculuk")
@@ -1237,14 +1369,14 @@ private struct TripsPage: View {
                     VStack(spacing: 14) {
                         Image(systemName: "map.circle.fill").font(.system(size: 52)).foregroundStyle(CitroenTheme.brand)
                         Text("İlk rotan burada görünecek").font(.headline).foregroundStyle(CitroenTheme.text)
-                        Text("Bluetooth ve konum açıkken araçla yapılan sürüşler otomatik kaydedilir. Yolculuk bitince rota ve sürüş özeti burada görünür.")
+                        Text("Android’de rota kaydını açıp araçla sürüş yaptıktan sonra burada Yenile’ye bas. Son park konumu da Android’den eşitlenir.")
                             .font(.subheadline).foregroundStyle(CitroenTheme.muted).multilineTextAlignment(.center)
                     }
                     .frame(maxWidth: .infinity).padding(22)
                     .background(CitroenTheme.surface, in: RoundedRectangle(cornerRadius: 20))
                 } else {
                     ForEach(trips) { trip in
-                        tripCard(trip)
+                        tripCard(trip, historicalRate: historicalRate)
                     }
                 }
             }
@@ -1253,17 +1385,18 @@ private struct TripsPage: View {
         .background(CitroenTheme.canvas)
         .navigationTitle("Yolculuklar")
         .navigationBarTitleDisplayMode(.inline)
-        .confirmationDialog("Yolculuk silinsin mi?", isPresented: Binding(
+        .task { gateway.refreshRouteHistoryNow() }
+        .confirmationDialog("Yolculuk iPhone’da gizlensin mi?", isPresented: Binding(
             get: { tripToDelete != nil },
             set: { if !$0 { tripToDelete = nil } }
         ), titleVisibility: .visible) {
-            Button("Yolculuğu sil", role: .destructive) {
+            Button("iPhone’da gizle", role: .destructive) {
                 if let tripToDelete { vehicle.deleteSavedTrip(id: tripToDelete.id) }
                 tripToDelete = nil
             }
             Button("Vazgeç", role: .cancel) { tripToDelete = nil }
         } message: {
-            Text("Bu yolculuğun rota ve ölçüm bilgileri bu telefondan kaldırılır.")
+            Text("Araç telefonundaki rota kaydı korunur.")
         }
     }
 
@@ -1281,7 +1414,7 @@ private struct TripsPage: View {
         .background(CitroenTheme.surface, in: RoundedRectangle(cornerRadius: 16))
     }
 
-    private func tripCard(_ trip: VehicleTrip) -> some View {
+    private func tripCard(_ trip: VehicleTrip, historicalRate: Double?) -> some View {
         VStack(alignment: .leading, spacing: 13) {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -1301,7 +1434,7 @@ private struct TripsPage: View {
                         .background(CitroenTheme.softSurface, in: Circle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Bu yolculuğu sil")
+                .accessibilityLabel("Bu yolculuğu iPhone’da gizle")
                 Label(trip.endedAt == nil ? "Devam ediyor" : "Tamamlandı", systemImage: trip.endedAt == nil ? "car.side" : "checkmark.circle.fill")
                     .font(.system(size: 10, weight: .bold)).foregroundStyle(CitroenTheme.brand)
                     .padding(.horizontal, 9).padding(.vertical, 6).background(CitroenTheme.brand.opacity(0.12), in: Capsule())
@@ -1334,7 +1467,7 @@ private struct TripsPage: View {
                     .padding(12).frame(maxWidth: .infinity, alignment: .leading)
                     .background(CitroenTheme.softSurface, in: RoundedRectangle(cornerRadius: 12))
             }
-            TripStatsGrid(trip: trip)
+            TripStatsGrid(trip: trip, historicalRate: historicalRate)
             TripBatteryBars(start: trip.startBatteryPercent, end: trip.endBatteryPercent)
         }
         .padding(15).background {
@@ -1353,23 +1486,17 @@ private func tripDistanceValue(_ trip: VehicleTrip) -> Double? {
 
 private struct TripStatsGrid: View {
     let trip: VehicleTrip
-    private var odometerDistance: Double? {
-        guard let start = trip.startOdometerKm, let end = trip.endOdometerKm, end >= start else { return nil }
-        return end - start
-    }
-    private var distance: Double? {
-        if let odometerDistance, odometerDistance > 0 { return odometerDistance }
-        let gps = tripDistanceKm(trip.points)
-        return gps > 0 ? gps : nil
-    }
-    private var batteryUsed: Double? {
-        guard let start = trip.startBatteryPercent, let end = trip.endBatteryPercent,
-              start > end, start <= 100, end >= 0 else { return nil }
-        return start - end
-    }
+    let historicalRate: Double?
+
+    private var distance: Double? { tripDistanceValue(trip) }
+    private var batteryUsed: Double? { tripBatteryUse(trip) }
     private var energyUsedKWh: Double? {
-        guard let batteryUsed else { return nil }
-        return batteryUsed / 100 * topolinoBatteryCapacityKWh
+        if let batteryUsed { return batteryUsed / 100 * topolinoBatteryCapacityKWh }
+        guard let distance, let historicalRate else { return nil }
+        return distance * historicalRate / 100
+    }
+    private var estimateSource: String {
+        batteryUsed == nil ? "Sürüş ortalaması" : "Batarya farkı"
     }
     private var routeCostTL: Double? {
         energyUsedKWh.map { $0 * homeElectricityPricePerKWh }
@@ -1387,15 +1514,15 @@ private struct TripStatsGrid: View {
     }
     var body: some View {
         LazyVGrid(columns: [GridItem(.flexible(), spacing: 7), GridItem(.flexible(), spacing: 7), GridItem(.flexible(), spacing: 7)], spacing: 7) {
-            stat("Başlangıç", value: number(trip.startOdometerKm), unit: "km sayacı")
-            stat("Bitiş", value: number(trip.endOdometerKm), unit: "km sayacı")
-            stat("Mesafe", value: number(distance), unit: "km")
+            stat("Başlangıç", value: number(trip.startOdometerKm), unit: trip.startOdometerKm == nil ? "Sayaç verisi yok" : "km sayacı")
+            stat("Bitiş", value: number(trip.endOdometerKm), unit: trip.endOdometerKm == nil ? "Sayaç verisi yok" : "km sayacı")
+            stat("Mesafe", value: number(distance), unit: distance == nil ? "Mesafe verisi yok" : "km")
             stat("İlk batarya", value: trip.startBatteryPercent.map { "%\(Int($0.rounded()))" } ?? "—", unit: "")
             stat("Son batarya", value: trip.endBatteryPercent.map { "%\(Int($0.rounded()))" } ?? "—", unit: "")
             stat("Süre", value: tripDuration(trip), unit: "")
-            stat("Enerji tüketimi", value: number(energyUsedKWh), unit: energyUsedKWh == nil ? "Batarya verisi yok" : "kWh · tahmini")
+            stat("Enerji tüketimi", value: number(energyUsedKWh), unit: energyUsedKWh == nil ? "Tüketim verisi yok" : "kWh · " + estimateSource)
             stat("Yolculuk maliyeti", value: routeCostTL.map { "\($0.formatted(.number.precision(.fractionLength(0...1)))) TL" } ?? "—", unit: "tahmini")
-            stat("100 km maliyeti", value: costPer100Km.map { "\($0.formatted(.number.precision(.fractionLength(0...1)))) TL" } ?? "—", unit: efficiencyLabel ?? "Ölçüm bekleniyor")
+            stat("100 km maliyeti", value: costPer100Km.map { "\($0.formatted(.number.precision(.fractionLength(0...1)))) TL" } ?? "—", unit: costPer100Km == nil ? "Ölçüm bekleniyor" : batteryUsed == nil ? "Sürüş ortalaması" : efficiencyLabel ?? "Tahmini")
         }
         .accessibilityElement(children: .contain)
     }
@@ -1460,13 +1587,17 @@ private struct TripBatteryBars: View {
                 }
             }
             .accessibilityLabel("Varış batarya seviyesi \(end.map { "yüzde \(Int($0.rounded()))" } ?? "bilinmiyor")")
-            if let start, let end {
-                Text("%\(Int(start.rounded())) → %\(Int(end.rounded()))")
+            if start != nil || end != nil {
+                Text("\(batteryLabel(start)) → \(batteryLabel(end))")
                     .font(.caption2.weight(.semibold)).monospacedDigit().foregroundStyle(.secondary)
             } else {
                 Text("Batarya ölçümü yok").font(.caption2).foregroundStyle(.secondary)
             }
         }
+    }
+
+    private func batteryLabel(_ value: Double?) -> String {
+        value.map { "%\(Int($0.rounded()))" } ?? "—"
     }
 
     private func segmentColor(_ index: Int) -> Color {
@@ -1484,32 +1615,43 @@ private struct ChargeEfficiencySummary {
     let tlPer100Km: Double
     let efficiencyLabel: String
     let tripCount: Int
+    let totalTripCount: Int
+    let measuredTripCount: Int
 }
 
 private func chargeEfficiencySummary(for trips: [VehicleTrip]) -> ChargeEfficiencySummary? {
-    let measured = trips.compactMap { trip -> (distance: Double, percent: Double)? in
-        guard trip.endedAt != nil,
-              let start = trip.startBatteryPercent, let end = trip.endBatteryPercent,
-              start > end, start <= 100, end >= 0 else { return nil }
-        let odometerDistance: Double? = {
-            guard let a = trip.startOdometerKm, let b = trip.endOdometerKm, b > a else { return nil }
-            return b - a
-        }()
-        let distance = odometerDistance ?? tripDistanceKm(trip.points)
-        guard distance > 0.05 else { return nil }
-        return (distance, start - end)
+    let completed = trips.filter { $0.endedAt != nil }
+    let routes = completed.compactMap { trip -> (distance: Double, percent: Double?)? in
+        guard let distance = tripDistanceValue(trip), distance.isFinite, distance > 0 else { return nil }
+        return (distance, tripBatteryUse(trip))
     }
-    guard !measured.isEmpty else { return nil }
-    let distance = measured.reduce(0) { $0 + $1.distance }
-    let percent = measured.reduce(0) { $0 + $1.percent }
-    guard distance > 0, percent > 0 else { return nil }
-    let kWhPer100Km = percent / 100 * topolinoBatteryCapacityKWh / distance * 100
-    return ChargeEfficiencySummary(kmPerFullCharge: distance / percent * 100,
-                                   percentPer10Km: percent / distance * 10,
+    // Very short trips can distort the baseline because battery level is rounded.
+    let measuredRates = routes.compactMap { route -> Double? in
+        guard route.distance > 0.05, let percent = route.percent else { return nil }
+        return percent / route.distance * 100
+    }
+    guard !measuredRates.isEmpty else { return nil }
+    let baseline = measuredRates.reduce(0, +) / Double(measuredRates.count)
+    let rates = routes.map { route -> Double in
+        guard route.distance > 0.05, let percent = route.percent else { return baseline }
+        return percent / route.distance * 100
+    }
+    let percentPer100Km = rates.reduce(0, +) / Double(rates.count)
+    let kWhPer100Km = percentPer100Km * topolinoBatteryCapacityKWh / 100
+    return ChargeEfficiencySummary(kmPerFullCharge: 10_000 / percentPer100Km,
+                                   percentPer10Km: percentPer100Km / 10,
                                    kWhPer100Km: kWhPer100Km,
                                    tlPer100Km: kWhPer100Km * homeElectricityPricePerKWh,
                                    efficiencyLabel: efficiencyRating(kWhPer100Km),
-                                   tripCount: measured.count)
+                                   tripCount: rates.count,
+                                   totalTripCount: completed.count,
+                                   measuredTripCount: measuredRates.count)
+}
+
+private func tripBatteryUse(_ trip: VehicleTrip) -> Double? {
+    guard let start = trip.startBatteryPercent, let end = trip.endBatteryPercent,
+          start > end, start <= 100, end >= 0 else { return nil }
+    return start - end
 }
 
 private let topolinoBatteryCapacityKWh = 5.4
@@ -1634,17 +1776,17 @@ private struct VehicleInfoPage: View {
     private var can: AndroidGatewayCANTelemetry? { gateway.liveEspCan }
     private var classicCharge: ESPClassicChargeEstimate? { gateway.classicChargeEstimate(at: vehicle.estimateNow) }
     var body: some View {
-        TestPage(title: "Belgeler", subtitle: "ESP CAN araç bilgileri ve ağ geçidi durumu") {
+        TestPage(title: "Belgeler", subtitle: "BM+ CAN araç bilgileri ve ağ geçidi durumu") {
             TestCard(title: "Araç teknik bilgileri") {
                 valueRow("Model", value: "Topolino")
-                valueRow("Kilometre sayacı", value: (can?.odometerKm ?? classicCharge?.odometerKm).map { "\($0.formatted(.number.precision(.fractionLength(0...1)))) km\(can == nil && classicCharge != nil ? " · son şarj ESP kaydı" : "")" } ?? "Veri bekleniyor")
+                valueRow("Kilometre sayacı", value: (can?.odometerKm ?? classicCharge?.odometerKm).map { "\($0.formatted(.number.precision(.fractionLength(0...1)))) km\(can == nil && classicCharge != nil ? " · son şarj BM+ kaydı" : "")" } ?? "Veri bekleniyor")
                 valueRow("Batarya", value: can?.batteryPercent.map { "\($0)%" } ?? classicCharge.map { "≈ \(Int($0.batteryPercent.rounded()))%" } ?? "Veri bekleniyor")
                 valueRow("Kalan menzil", value: can?.rangeKm.map { "\($0) km" } ?? classicCharge.map { "≈ \(Int($0.rangeKm.rounded())) km" } ?? "Veri bekleniyor")
                 valueRow("Vites", value: can?.gear ?? "Veri bekleniyor")
                 valueRow("Son araç verisi", value: can?.timestamp ?? classicCharge?.sourceTimestamp ?? "Henüz kayıt yok")
             }
             TestCard(title: "Araç bağlantısı") {
-                valueRow("Durum", value: can != nil ? "ESP CAN canlı · Android ağ geçidi" : classicCharge != nil ? "Son şarj ESP kaydı · klasik hesap" : "ESP verisi bekleniyor")
+                valueRow("Durum", value: can != nil ? "BM+ CAN canlı · Android ağ geçidi" : classicCharge != nil ? "Son BM+ kaydı · klasik hesap" : "BM+ verisi bekleniyor")
                 Text(gateway.status).font(.subheadline).foregroundStyle(.secondary)
             }
             TestCard(title: "Yol yardım") {
@@ -1735,5 +1877,174 @@ private func valueRow(_ title: String, value: String) -> some View {
 private extension View {
     func cardStyle() -> some View {
         background(CitroenTheme.surface, in: RoundedRectangle(cornerRadius: 18))
+    }
+}
+
+private struct BMDashboardPage: View {
+    @ObservedObject var monitor: BMLiveMonitor
+    @ObservedObject var gateway: AndroidGatewayClient
+    @State private var confirmParked = false
+    @State private var showRawFrames = false
+
+    private var values: [String: String] { Dictionary(uniqueKeysWithValues: monitor.metrics) }
+    private let vehicleFields: [(String, String)] = [
+        ("Batarya doluluğu", "Batarya"), ("Menzil", "Menzil"), ("Vites", "Vites"),
+        ("Kilometre sayacı", "Kilometre"), ("Batarya gerilimi", "Batarya gerilimi · ham"),
+        ("Batarya akımı", "Batarya akımı · ham"), ("Batarya gücü · yumuşatılmış", "Batarya gücü"),
+        ("12 V akü", "12 V akü"), ("Batarya sıcaklığı 1", "Batarya sıcaklığı 1"),
+        ("Batarya sıcaklığı 2", "Batarya sıcaklığı 2"),
+        ("Kalan şarj süresi", "Doluma kalan süre · Topolino aday"),
+        ("Araç hazır", "Araç hazır"), ("Park freni", "Park freni")
+    ]
+    private let tripFields: [(String, String)] = [
+        ("Sürüş mesafesi", "Sürüş mesafesi"), ("Azami hız", "Sürüş azami hızı"),
+        ("Ortalama hız · hareket", "Sürüş ortalama hızı"),
+        ("Kullanılan enerji · tahmini", "Sürüşte kullanılan enerji · tahmini"),
+        ("Tüketim · tahmini", "Sürüş tüketimi · tahmini")
+    ]
+    private let diagnostics: [(String, String)] = [
+        ("Gerilim · 3 örnek ortalaması", "Batarya gerilimi · 3 örnek ortalaması"),
+        ("Akım · 3 örnek ortalaması", "Batarya akımı · 3 örnek ortalaması"),
+        ("Hız · 5 örnek medyanı", "Hız · 5 örnek medyanı"),
+        ("Hız örneği sayısı", "Hız · örnek sayısı"),
+        ("Son hız mesajı aralığı", "Hız mesaj aralığı · son"),
+        ("Hız mesaj sıklığı", "Hız mesaj sıklığı · 30 örnek ort."),
+        ("En uzun hız aralığı", "Hız mesaj aralığı · en uzun"),
+        ("Şarj süresi · DBC ham", "Şarj zamanı · DBC little-endian ham")
+    ]
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 0.5)) { timeline in
+            TestPage(title: "BM+ OBD", subtitle: "Topolino CAN · Doğrudan Bluetooth bağlantısı") {
+                connectionCard
+                TestCard(title: "Rota ve park") {
+                    Text("Rota ve son park konumu araçtaki Android telefonun GPS’inden alınır.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Text(gateway.routeHistoryStatus).font(.caption).foregroundStyle(.secondary)
+                    Button("Android rotalarını yenile") { gateway.refreshRouteHistoryNow() }
+                        .buttonStyle(.bordered)
+                }
+                TestCard(title: "Hız") {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(values["Hız · son CAN örneği"] ?? "— km/sa")
+                            .font(.system(size: 38, weight: .bold, design: .rounded)).monospacedDigit()
+                        Spacer()
+                        Text(ageLabel("Hız · son CAN örneği", now: timeline.date, limit: 2))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    if let interval = monitor.speedIntervalMilliseconds {
+                        Text("Son mesaj aralığı \((interval / 1000).formatted(.number.precision(.fractionLength(2)))) sn")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                TestCard(title: "Güç dengesi") {
+                    if let text = values["Batarya gücü · tüketim işaret adayı"],
+                       let power = Double(text.replacingOccurrences(of: " kW", with: "")) {
+                        PowerFlowMeter(powerKw: power)
+                        Text(ageLabel("Batarya gücü · tüketim işaret adayı", now: timeline.date, limit: 4))
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        Text("Batarya gerilimi ve akımı bekleniyor").foregroundStyle(.secondary)
+                    }
+                    valueRow("Enerji çıkışı · tahmini", value: values["Enerji çıkışı · oturum tahmini"] ?? "— kWh")
+                    valueRow("Enerji girişi · tahmini", value: values["Enerji girişi · oturum tahmini"] ?? "— kWh")
+                    valueRow("Rejenerasyon adayı", value: values["Rejenerasyon · Wh"] ?? "— Wh")
+                    if let flow = values["Enerji akış yorumu"] {
+                        Text(flow).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Text("Enerji ve mesaj aralıkları iPhone’un BLE alım zamanına göre hesaplanır.")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+                TestCard(title: "Araç ve batarya") {
+                    valueRow("Şasi numarası (VIN)", value: monitor.vehicleVIN ?? "—")
+                        .textSelection(.enabled)
+                    if monitor.bmWatching && monitor.bmReceiveMode == .speedAndPower {
+                        Text("VIN, vites ve menzil Tüm CAN modunda okunur.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    metricRows(vehicleFields, now: timeline.date)
+                }
+                TestCard(title: "Sürüş özeti") { metricRows(tripFields) }
+                TestCard(title: "Örnekleme") {
+                    DisclosureGroup("Bağlantı ve örnek ayrıntıları") { metricRows(diagnostics).padding(.top, 8) }
+                }
+                rawCard
+            }
+        }
+        .confirmationDialog("Araç park halinde mi?", isPresented: $confirmParked, titleVisibility: .visible) {
+            Button("Park halinde · Tüm CAN") { monitor.connectBM(mode: .all) }
+            Button("Park halinde · Hız + güç") { monitor.connectBM(mode: .speedAndPower) }
+            Button("Vazgeç", role: .cancel) {}
+        } message: {
+            Text("Tüm CAN vites, menzil ve VIN’i de okur. Hız + güç yalnızca 0x580 ve 0x581 çerçevelerini alır.")
+        }
+    }
+
+    private var connectionCard: some View {
+        TestCard(title: "Bağlantı") {
+            Text(monitor.status).font(.subheadline).foregroundStyle(.secondary)
+            if monitor.bmWatching {
+                Text(monitor.bmReceiveMode == .all ? "Tüm CAN" : "Hız + güç")
+                    .font(.caption.bold()).foregroundStyle(CitroenTheme.brand)
+                ForEach(Array(monitor.adapters.enumerated()), id: \.element.id) { index, adapter in
+                    Button {
+                        monitor.chooseAdapter(adapter.id)
+                    } label: {
+                        Label("\(adapter.name) · \(index + 1)", systemImage: "link")
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                Button("İzlemeyi durdur", role: .destructive) { monitor.disconnect() }
+                    .buttonStyle(.bordered)
+            } else {
+                Button("BM+ ile pasif izle") { confirmParked = true }
+                    .buttonStyle(.borderedProminent)
+            }
+        }
+    }
+
+    private var rawCard: some View {
+        TestCard(title: "Ham CAN çerçeveleri") {
+            Text("Toplam \(monitor.frameCount) · Ana eşleme dışı \(monitor.unresolvedFrameCount)")
+                .font(.caption).foregroundStyle(.secondary)
+            if let captureError = monitor.captureError {
+                Text(captureError).font(.caption).foregroundStyle(.orange)
+            }
+            if let url = monitor.captureURL, monitor.frameCount > 0 {
+                ShareLink(item: url) { Label("CAN kaydını paylaş", systemImage: "square.and.arrow.up") }
+                    .buttonStyle(.bordered)
+            }
+            DisclosureGroup("Son \(min(40, monitor.entries.count)) çerçeve", isExpanded: $showRawFrames) {
+                ForEach(monitor.entries.prefix(40)) { frame in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("\(frame.time.formatted(.dateTime.hour().minute().second())) · \(frame.idText) · DLC \(frame.dlc)")
+                            .font(.caption2).foregroundStyle(.secondary)
+                        Text(frame.dataText).font(.system(.caption, design: .monospaced))
+                        Text(frame.summary).font(.caption2).foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+                    .padding(.vertical, 4)
+                }
+            }
+        }
+    }
+
+    private func metricRows(_ fields: [(String, String)], now: Date? = nil) -> some View {
+        ForEach(fields, id: \.1) { title, key in
+            VStack(alignment: .trailing, spacing: 0) {
+                valueRow(title, value: values[key] ?? "—")
+                if let now, values[key] != nil {
+                    let freshness = ageLabel(key, now: now, limit: 3)
+                    Text(freshness).font(.caption2)
+                        .foregroundStyle(freshness == "Canlı" ? Color.green : Color.secondary)
+                }
+            }
+        }
+    }
+
+    private func ageLabel(_ key: String, now: Date, limit: TimeInterval) -> String {
+        guard let updated = monitor.metricUpdatedAt[key] else { return "Veri bekleniyor" }
+        return monitor.isConnected && now.timeIntervalSince(updated) < limit ? "Canlı" : "Son okunan"
     }
 }

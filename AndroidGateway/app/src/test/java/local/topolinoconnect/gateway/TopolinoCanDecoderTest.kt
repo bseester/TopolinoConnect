@@ -7,19 +7,6 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TopolinoCanDecoderTest {
-    @Test fun usbLineAccumulatorReassemblesPartialAndMultipleReads() {
-        val accumulator = SerialLineAccumulator()
-        assertEquals(emptyList<String>(), accumulator.append("CAN 11-bit ID=0x581 ".toByteArray()))
-        assertEquals(listOf("CAN 11-bit ID=0x581 DLC=8", "{\"type\":\"telemetry\"}"),
-            accumulator.append("DLC=8\n{\"type\":\"telemetry\"}\n".toByteArray()))
-    }
-
-    @Test fun usbLineAccumulatorDropsOversizedLineButRecoversAtNewline() {
-        val accumulator = SerialLineAccumulator(maxLineLength = 8)
-        assertEquals(emptyList<String>(), accumulator.append("123456789bad\n".toByteArray()))
-        assertEquals(listOf("OK"), accumulator.append("OK\n".toByteArray()))
-    }
-
     @Test fun packFrameUsesMacLayoutAndVerifiedSocMarker() {
         val frame = bytes(0xD8, 0xFE, 0x58, 0x1B, 0, 78, 0x13, 0)
         val decoded = TopolinoCanDecoder.decodeFrame(0x580, frame, null)!!
@@ -81,38 +68,6 @@ class TopolinoCanDecoderTest {
         assertTrue(parking.handbrake!!)
         val unset = TopolinoCanDecoder.decodeFrame(0x714, bytes(2, 0), null)!!
         assertFalse(unset.handbrake!!)
-    }
-
-    @Test fun usbParserAcceptsMacMonitorFormatAndRejectsMalformedRows() {
-        val parsed = MacCanSerialFrameParser.parse("CAN 11-bit ID=0x580 DLC=8 DATA=D8 FE 58 1B 00 4E 13 00 TS_US=4294967295")!!
-        assertEquals(0x580L, parsed.identifier)
-        assertFalse(parsed.extended)
-        assertEquals(8, parsed.dlc)
-        assertEquals(0xD8.toByte(), parsed.data[0])
-        assertEquals(4_294_967_295L, parsed.timestampUs)
-        assertTrue(MacCanSerialFrameParser.parse("CAN 11-bit ID=0x800 DLC=1 DATA=00") == null)
-        assertTrue(MacCanSerialFrameParser.parse("CAN 11-bit ID=0x580 DLC=2 DATA=00") == null)
-        assertTrue(MacCanSerialFrameParser.parse("CAN 29-bit ID=0x20000000 DLC=0 DATA=") == null)
-        assertTrue(MacCanSerialFrameParser.parse("CAN 11-bit ID=0x580 DLC=0 DATA= TS_US=4294967296") == null)
-    }
-
-    @Test fun usbParserHandlesMacTelemetryAndInvalidSentinels() {
-        val decoded = MacCanSerialFrameParser.decodeTelemetry(
-            "{\"type\":\"telemetry\",\"can\":true,\"frames\":7,\"speed_kmh\":25,\"odometer_km\":12.3,\"soc_pct\":78,\"range_km\":58,\"voltage_v\":70,\"current_a\":-29.6,\"battery_12v\":12.6,\"temp1_c\":29,\"temp2_c\":31,\"remaining_min\":30,\"gear\":\"D\",\"ready\":1,\"handbrake\":0}",
-            null
-        )!!
-        assertTrue(decoded.canLive)
-        assertEquals(78.0, decoded.batteryPercent!!, 0.001)
-        assertEquals(58.0, decoded.rangeKm!!, 0.001)
-        assertEquals("D", decoded.gear)
-        assertEquals(30, decoded.chargeMinutesRemaining)
-        assertEquals(false, decoded.handbrake)
-        val stale = MacCanSerialFrameParser.decodeTelemetry(
-            "{\"type\":\"telemetry\",\"can\":false,\"temp1_c\":-99,\"soc_pct\":255}", null
-        )!!
-        assertNull(stale.temperature1C)
-        assertNull(stale.batteryPercent)
-        assertNull(MacCanSerialFrameParser.decodeTelemetry("not json", null))
     }
 
     private fun bytes(vararg values: Int) = ByteArray(values.size) { values[it].toByte() }

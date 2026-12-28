@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="route_sync_now">Şimdi eşitle</string>
+    <string name="route_open_map">Haritada aç</string>
+    <string name="route_delete">Sil</string>
+</resources>

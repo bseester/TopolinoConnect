@@ -1,11 +1,8 @@
 package local.topolinoconnect.gateway
 
 import android.app.Activity
-import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Intent
-import android.content.pm.PackageManager
-import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -18,12 +15,13 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
 
-/** Full CAN dashboard, live telemetry, trip estimates, and raw frames from the ESP GATT stream. */
+/** Full CAN dashboard, live telemetry, trip estimates, and raw frames from vLinker BM+. */
 // The app ships Turkish-only; live CAN readouts are intentionally assembled in Turkish.
 @SuppressLint("SetTextI18n")
-class EspCanActivity : Activity() {
+class BmCanActivity : Activity() {
     private lateinit var status: TextView
     private lateinit var values: TextView
+    private lateinit var vinReadout: TextView
     private lateinit var session: TextView
     private lateinit var frames: TextView
     private lateinit var dashboard: TopolinoDashboardView
@@ -43,8 +41,8 @@ class EspCanActivity : Activity() {
             setBackgroundColor(0xFF091020.toInt())
         }
         setContentView(ScrollView(this).apply { addView(layout) })
-        layout.addView(label("ESP CAN · ARAÇ VERİLERİ", 23, true))
-        status = label("ESP BLE yayını bekleniyor", 15)
+        layout.addView(label("TOPOLINO CAN · ARAÇ VERİLERİ", 23, true))
+        status = label("BM+ CAN verisi bekleniyor", 15)
         layout.addView(status)
 
         dashboard = TopolinoDashboardView(this)
@@ -54,8 +52,11 @@ class EspCanActivity : Activity() {
         })
 
         layout.addView(label("Canlı araç ve batarya verileri", 17, true))
-        values = label("Henüz ESP CAN verisi alınmadı", 14)
+        values = label("Henüz CAN verisi alınmadı", 14)
         layout.addView(values)
+        vinReadout = label("Şasi numarası (VIN) · —", 14)
+        vinReadout.setTextIsSelectable(true)
+        layout.addView(vinReadout)
 
         layout.addView(label("Bu oturum", 17, true).apply { setPadding(0, dp(18), 0, 0) })
         session = label("Oturum verileri bekleniyor", 14)
@@ -67,46 +68,16 @@ class EspCanActivity : Activity() {
         frames.typeface = android.graphics.Typeface.MONOSPACE
         layout.addView(frames)
 
-        layout.addView(button("ESP BLE taramasını başlat", true) { requestScanPermissionsAndStart() })
         layout.addView(button("Göstergeyi tam ekran aç", false) {
             startActivity(Intent(this, TopolinoGaugeActivity::class.java))
         })
-        layout.addView(label("Ham çerçeveler, ESP’nin FDE1/FDE2 BLE kanalından gelir. Bu kanal için güncel ESP yazılımı gerekir.", 13))
+        layout.addView(label("BM+ pasif dinlemeyi ana ekrandan başlatabilirsin.", 13))
         handler.post(refresh)
-    }
-
-    private fun startGateway() {
-        GatewayConfig.setInputMode(this, GatewayConfig.InputMode.BLUETOOTH)
-        GatewayConfig.setAutoStart(this, true)
-        val intent = Intent(this, GatewayService::class.java).setAction(GatewayService.ACTION_START)
-        startForegroundService(intent)
-    }
-
-    private fun requestScanPermissionsAndStart() {
-        val required = mutableListOf<String>()
-        if (Build.VERSION.SDK_INT >= 31) {
-            if (checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) != PackageManager.PERMISSION_GRANTED) required += Manifest.permission.BLUETOOTH_SCAN
-            if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) required += Manifest.permission.BLUETOOTH_CONNECT
-        } else {
-            if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) required += Manifest.permission.ACCESS_FINE_LOCATION
-            if (checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) required += Manifest.permission.ACCESS_COARSE_LOCATION
-        }
-        if (required.isNotEmpty()) requestPermissions(required.toTypedArray(), REQUEST_SCAN_PERMISSIONS) else startGateway()
-    }
-
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode != REQUEST_SCAN_PERMISSIONS) return
-        val granted = if (Build.VERSION.SDK_INT >= 31) {
-            checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED &&
-                checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
-        } else checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED &&
-            checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
-        if (granted) startGateway() else status.text = "ESP taraması için Bluetooth izni gerekli"
     }
 
     private fun render() {
         dashboard.refreshFromRuntime()
+        vinReadout.text = "Şasi numarası (VIN) · ${GatewayRuntime.vehicleVin ?: "—"}"
         val can = GatewayRuntime.espCan
         status.text = buildString {
             append(GatewayRuntime.status)
@@ -114,21 +85,29 @@ class EspCanActivity : Activity() {
         }
         if (can == null) {
             values.text = ClassicRangeEstimateStore.estimate(this)?.let {
-                "Araç verisi yok · son güvenilir ESP batarya örneğinden tahmini menzil ≈ ${it.rangeKm.toInt()} km (klasik hesap)"
-            } ?: "ESP CAN verisi bekleniyor. ESP açık, BLE yayını etkin ve MCP2515’ten CAN verisi geliyor olmalı."
+                "Araç verisi yok · son güvenilir batarya ${it.batteryPercent.toInt()}% · tahmini menzil ≈ ${it.rangeKm.toInt()} km (klasik hesap)"
+            } ?: "BM+ CAN verisi bekleniyor."
         } else {
-            val canLive = can.optBoolean("canLive", true)
-            val liveRange = can.optDouble("rangeKm", Double.NaN).takeIf {
+            val canLive = can.optBoolean("canLive", true) && GatewayRuntime.hasFreshTelemetry()
+            val rawRange = can.optDouble("rangeKm", Double.NaN).takeIf {
                 canLive && it.isFinite() && it > 0.0
             }
+            val liveRange = rawRange?.takeUnless { can.optBoolean("rangeEstimated") }
+                ?.takeIf {
+                canLive && can.optBoolean("charging") != true && it.isFinite() && it > 0.0
+            }
             val classicRange = ClassicRangeEstimateStore.estimate(this)
+            val projectedBattery = classicRange?.takeIf { can.optBoolean("charging") && it.isChargingProjection }
+            val batteryText = projectedBattery?.let { "≈ ${it.batteryPercent.toInt()}%" }
+                ?: can.nullableText("batteryPercent") + "%"
             val rangeText = liveRange?.let { "${it.toInt()} km" }
                 ?: classicRange?.let { "≈ ${it.rangeKm.toInt()} km · klasik hesap" }
-                ?: can.nullableText("rangeKm").let { "$it km" }
+                ?: rawRange?.let { "${if (can.optBoolean("rangeEstimated")) "≈ " else ""}${it.toInt()} km" }
+                ?: "— km"
             values.text = buildString {
                 if (!canLive) append("Araç çevrim dışı · yalnızca mevcut şarj alanları gösteriliyor\n")
                 append("Vites: ${can.nullableText("gear")} · READY: ${can.booleanText("ready")} · El freni: ${can.booleanText("handbrake")}\n")
-                append("Batarya: ${can.nullableText("batteryPercent")}% · Menzil: $rangeText · ODO: ${can.nullableNumber("odometerKm")} km\n")
+                append("Batarya: $batteryText · Menzil: $rangeText · ODO: ${can.nullableNumber("odometerKm")} km\n")
                 append("Batarya: ${can.nullableNumber("voltageV")} V · ${can.nullableNumber("currentA")} A · Güç dengesi: ${can.nullableNumber("batteryPowerKw")} kW\n")
                 append("Güç işareti: + çekiş/tüketim adayı · − bataryaya giriş/geri kazanım adayı\n")
                 append("12 V akü: ${can.nullableNumber("battery12V")} V · Sıcaklıklar: ${can.nullableText("temperature1C")} / ${can.nullableText("temperature2C")} °C\n")
@@ -136,14 +115,14 @@ class EspCanActivity : Activity() {
                 append("Şarj: ${when { can.isNull("charging") -> "—"; can.optBoolean("charging") -> "Şarj oluyor"; else -> "Şarjda değil" }}")
                 if (!can.isNull("chargeMinutesRemaining")) append(" · Doluma kalan: ${can.optInt("chargeMinutesRemaining") / 60} sa ${can.optInt("chargeMinutesRemaining") % 60} dk")
                 append(" · Şarj gücü: ${can.nullableNumber("chargePowerKw")} kW\n")
-                append("Kaynak: ${can.optString("source", "Topolino ESP CAN BLE")} · Paket: ${can.optString("timestamp", "—")}")
+                append("Kaynak: ${can.optString("source", "BM+ CAN")} · Paket: ${can.optString("timestamp", "—")}")
             }
         }
 
         session.text = buildString {
             append("Mesafe: ${fmt(GatewayRuntime.sessionTripDistanceKm)} km · Tüketim enerjisi: ${fmt(GatewayRuntime.sessionEnergyOutKwh)} kWh\n")
             append("Tahmini sürüş enerjisi: ${fmtOrDash(GatewayRuntime.sessionEstimatedDriveEnergyKwh)} kWh · Tahmini tüketim: ${fmtOrDash(GatewayRuntime.sessionEstimatedConsumptionKwhPer100Km)} kWh/100 km\n")
-            append("Bataryaya giren enerji: ${fmt(GatewayRuntime.sessionEnergyInKwh)} kWh · Hareket hâlinde geri kazanım adayı: ${fmt(GatewayRuntime.sessionRegenCandidateKwh)} kWh")
+            append("Bataryaya giren enerji: ${fmt(GatewayRuntime.sessionEnergyInKwh * 1_000)} Wh · Hareket hâlinde geri kazanım adayı: ${fmt(GatewayRuntime.sessionRegenCandidateKwh * 1_000)} Wh")
         }
         val frameList = GatewayRuntime.canFrames
         frames.text = buildString {
@@ -153,7 +132,7 @@ class EspCanActivity : Activity() {
             if (frameList.length() == 0) append("Henüz ham çerçeve alınmadı")
             else for (index in 0 until minOf(frameList.length(), 32)) {
                 val frame = frameList.optJSONObject(index) ?: continue
-                append("${if (frame.optBoolean("simulation")) "[TEST] " else ""}${frame.optString("id")}  DLC ${frame.optInt("dlc")}  ${frame.optString("data")}  ${if (frame.optBoolean("resolved")) "Mac CAN decode" else "Ham · eşleşme yok"}\n")
+                append("${if (frame.optBoolean("simulation")) "[TEST] " else ""}${frame.optString("id")}  DLC ${frame.optInt("dlc")}  ${frame.optString("data")}  ${frame.optString("analysis").ifBlank { if (frame.optBoolean("resolved")) "Mac CAN decode" else "Ham · eşleşme yok" }}\n")
             }
         }
     }
@@ -185,5 +164,4 @@ class EspCanActivity : Activity() {
         super.onDestroy()
     }
 
-    companion object { private const val REQUEST_SCAN_PERMISSIONS = 1001 }
 }

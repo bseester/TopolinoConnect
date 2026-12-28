@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src https://tile.openstreetmap.org">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Dijital Gösterge Paneli</title>
+<style>
+:root{color-scheme:dark;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px);--bg:#050607;--panel:#0d1117;--ink:#f1f3f5;--dim:#8a93a0;--acc:#3d9bff}
+html{background:var(--bg)}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:"Barlow Condensed","Arial Narrow",Arial,sans-serif;display:flex;flex-direction:column;align-items:center;gap:18px;padding:20px 12px 28px}
+.cluster{width:100%;max-width:1000px;border-radius:56px;box-shadow:0 0 0 8px #0b0d10,0 0 0 9px #1a1f26,0 24px 60px #000c}
+svg{width:100%;height:auto;display:block;border-radius:56px}
+.trk{fill:none;stroke:#1c232c;stroke-width:6;stroke-linecap:round}
+.fill{fill:none;stroke:var(--acc);stroke-width:6;stroke-linecap:round;filter:drop-shadow(0 0 12px var(--acc))}
+.tk{stroke:#d9dee3;stroke-width:1.5}.tk.mj{stroke:#fff;stroke-width:3}.tk.rd{stroke:#ff3b30}.tk.rg{stroke:#3df06a}
+.lb{fill:#eef1f4;font-size:18px;text-anchor:middle;dominant-baseline:central;font-weight:500}
+.dm{fill:var(--dim)}
+.nd{stroke:#fff;stroke-width:4;stroke-linecap:round;filter:drop-shadow(0 0 5px var(--acc))}
+.rd{fill:none;stroke:#ff3b30;stroke-width:8}
+.road{fill:none;stroke:#aab2ba;stroke-linecap:round;stroke-linejoin:round}
+.sig{fill:#25352b}.sig.on{fill:#3df06a;animation:bl .7s steps(1) infinite}
+@keyframes bl{50%{opacity:.12}}
+@media (prefers-reduced-motion:reduce){.sig.on,.pulse{animation:none}}
+.pulse{animation:pl 2.2s ease-in-out infinite}@keyframes pl{50%{opacity:.03}}
+.tt{opacity:.14;transition:opacity .25s}.tt.on{opacity:1}
+.tt text{font-size:11px;font-weight:700;text-anchor:middle;dominant-baseline:central}
+.ctl{width:100%;max-width:1000px;display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:center}
+.ctl label{font-size:18px;color:var(--dim)}
+input[type=range]{flex:1 1 260px;accent-color:var(--acc);min-width:200px}
+button{font:inherit;font-size:18px;background:var(--panel);color:var(--ink);border:1px solid #2a3340;border-radius:10px;padding:8px 16px;cursor:pointer}
+button[aria-pressed=true]{border-color:var(--acc);color:var(--acc)}
+button:focus-visible,input:focus-visible{outline:2px solid #fff;outline-offset:2px}
+html,body{width:100%;height:100%;overflow:hidden;padding:0}
+body{display:grid;place-items:center}
+.cluster{width:min(calc(100vw - 24px),calc((100vh - 20px)*2));max-width:none}
+/* Dark monochrome street tiles; the GPS marker has its own color. */
+#streetTiles{filter:grayscale(1) invert(.94) brightness(.88) contrast(1.18)}
+</style>
+</head>
+<body>
+<div class="cluster">
+<svg viewBox="0 0 1000 500" role="img" aria-label="Dijital gösterge paneli">
+<defs>
+<linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#13161a"/><stop offset="1" stop-color="#040506"/></linearGradient>
+<radialGradient id="gl"><stop offset="0" stop-color="#3d9bff" stop-opacity=".4"/><stop offset="1" stop-color="#3d9bff" stop-opacity="0"/></radialGradient>
+<radialGradient id="vg" cx=".5" cy=".5" r=".72"><stop offset=".6" stop-color="#000" stop-opacity="0"/><stop offset="1" stop-color="#000" stop-opacity=".75"/></radialGradient>
+<linearGradient id="gs" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".08"/><stop offset=".5" stop-color="#fff" stop-opacity="0"/></linearGradient>
+<linearGradient id="wg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1f1112"/><stop offset=".6" stop-color="#0a0d11"/></linearGradient>
+<clipPath id="mc"><rect x="385" y="110" width="230" height="190" rx="12"/></clipPath>
+</defs>
+<rect width="1000" height="500" fill="url(#bg)"/>
+<rect x="14" y="14" width="972" height="472" rx="70" fill="none" stroke="#242c36" stroke-width="2"/>
+<circle cx="170" cy="330" r="220" fill="url(#gl)" opacity=".9"/><circle cx="830" cy="250" r="200" fill="url(#gl)" opacity=".8"/>
+<circle cx="200" cy="260" r="182" fill="#080a0d" opacity=".85"/><circle cx="800" cy="260" r="182" fill="#080a0d" opacity=".85"/>
+<g id="gL"></g><g id="gR"></g>
+<path id="fL" class="fill"/><path id="fR" class="fill"/>
+<g id="nL"><line class="nd" x1="141" y1="0" x2="181" y2="0"/></g>
+<g id="nR"><line class="nd" x1="141" y1="0" x2="181" y2="0"/></g>
+<!-- sol kadran merkezi -->
+<text id="spd" x="200" y="232" class="lb" style="font-size:84px;font-weight:600">—</text>
+<text x="200" y="284" class="lb dm" style="font-size:20px">km/h</text>
+<text id="trip" x="200" y="348" class="lb dm" style="font-size:18px">—</text>
+<g transform="translate(140,372)"><rect width="120" height="6" rx="3" fill="#1c232c"/><rect id="bar" width="0" height="6" rx="3" fill="#3df06a"/><text x="60" y="26" class="lb dm" style="font-size:15px">Batarya doluluğu</text></g>
+<!-- sağ kadran merkezi -->
+<text id="gr" x="800" y="232" class="lb" style="font-size:84px;font-weight:600">—</text>
+<text id="rpm" x="800" y="284" class="lb dm" style="font-size:20px">kW</text>
+<text id="avg" x="800" y="348" class="lb dm" style="font-size:18px">—</text>
+<g transform="translate(740,372)"><rect width="120" height="6" rx="3" fill="#1c232c"/><text x="60" y="26" class="lb dm" style="font-size:15px"></text></g>
+<!-- orta: saat, sinyaller -->
+<text id="clk" x="500" y="48" class="lb" style="font-size:30px;font-weight:600">13:31</text>
+<text x="500" y="82" class="lb dm" style="font-size:17px"></text>
+<!-- navigasyon kartı -->
+<rect x="385" y="110" width="230" height="275" rx="14" fill="#0a0d11" stroke="#242c36"/>
+<g clip-path="url(#mc)">
+  <rect x="385" y="110" width="230" height="190" fill="#111722"/>
+  <path d="M385 155H615 M385 205H615 M385 255H615 M450 110V300 M500 110V300 M550 110V300" stroke="#293545" fill="none"/>
+  <g id="streetTiles"></g>
+  <rect x="385" y="110" width="230" height="190" fill="#000" opacity=".08" pointer-events="none"/>
+  <polyline id="gpsTrack" fill="none" stroke="#48d7c5" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle id="gpsDot" cx="500" cy="205" r="7" fill="#3d9bff" stroke="white" stroke-width="2" visibility="hidden"/>
+  <text id="gps" x="500" y="261" class="lb" style="font-size:16px">GPS bekleniyor</text>
+</g>
+<text id="warning" x="500" y="418" class="lb" style="font-size:17px;font-weight:600"></text>
+<rect id="mdb" x="440" y="307" width="120" height="28" rx="14" fill="var(--acc)" fill-opacity=".16" stroke="var(--acc)" stroke-opacity=".55"/>
+<text id="md" x="500" y="322" class="lb" style="font-size:18px;font-weight:600;fill:var(--acc)">BM+</text>
+<text id="rng" x="448" y="353" class="lb" style="font-size:26px;font-weight:600">—</text><text id="rngL" x="448" y="374" class="lb dm" style="font-size:14px">Menzil</text><line id="dv" x1="500" y1="342" x2="500" y2="376" stroke="#fff" opacity=".15"/>
+<text id="rgt" x="552" y="353" class="lb" style="font-size:26px;font-weight:600;fill:#3df06a">—</text><text id="rgtL" x="552" y="374" class="lb dm" style="font-size:14px">Geri kazanım</text>
+<!-- lambalar -->
+<g id="tEB" class="tt" transform="translate(360,412)" fill="none" stroke="#ff3b30" stroke-width="2.4" stroke-linecap="round"><circle r="13"/><path d="M-21 -9 q-6 9 0 18 M21 -9 q6 9 0 18"/><text fill="#ff3b30" stroke="none" style="font-size:15px">P</text></g>
+<line x1="60" y1="445" x2="940" y2="445" stroke="#fff" opacity=".12"/>
+<text id="tot" x="60" y="470" class="lb" style="text-anchor:start;font-size:20px">—</text>
+<text x="940" y="470" class="lb dm" style="text-anchor:end;font-size:20px">Batarya</text>
+<text id="pw" x="850" y="470" class="lb" style="text-anchor:end;font-size:20px">—</text>
+<rect width="1000" height="500" fill="url(#vg)" pointer-events="none"/>
+<path d="M0 0 H620 L340 500 H0z" fill="url(#gs)" pointer-events="none"/>
+<text x="500" y="394" class="lb dm" style="font-size:14px">© OpenStreetMap</text>
+<g id="brakeAlert" visibility="hidden" pointer-events="none">
+  <rect x="384" y="109" width="232" height="291" rx="14" fill="#10090b" stroke="#ff6259" stroke-width="1.5"/>
+  <circle cx="500" cy="203" r="36" fill="#35171b" stroke="#ff6259" stroke-width="2"/>
+  <text x="500" y="203" class="lb" style="font-size:36px;font-weight:700;fill:#ff6259">P</text>
+  <text x="500" y="277" class="lb" style="font-size:24px;font-weight:700">El freni çekili</text>
+  <text x="500" y="313" class="lb dm" style="font-size:17px">El frenini indirin</text>
+</g>
+<g id="chargeAlert" visibility="hidden" pointer-events="none">
+  <rect width="1000" height="500" fill="#060a10" opacity=".98"/>
+  <circle cx="500" cy="124" r="43" fill="#162e38" stroke="#48d7c5" stroke-width="2"/>
+  <path d="M506 89 477 127h20l-6 31 32-43h-21z" fill="#48d7c5"/>
+  <text x="500" y="209" class="lb" style="font-size:42px;font-weight:700">Araç şarj oluyor</text>
+  <text id="chargeDetail" x="500" y="281" class="lb" style="font-size:31px;fill:#48d7c5">—</text>
+  <text x="500" y="318" class="lb dm" style="font-size:18px">Doluma kalan süre</text>
+  <text id="chargeBattery" x="500" y="376" class="lb" style="font-size:25px"></text>
+  <text id="chargeBrake" x="500" y="424" class="lb" style="fill:#ff6259;font-size:18px"></text>
+</g>
+</svg>
+</div>
+
+<script>
+const NS="http://www.w3.org/2000/svg",$=id=>document.getElementById(id),rd=d=>d*Math.PI/180;
+const pt=(c,r,d)=>[c[0]+r*Math.cos(rd(d)),c[1]+r*Math.sin(rd(d))];
+const arc=(c,r,a,b)=>{const p=pt(c,r,a),q=pt(c,r,b);return`M${p[0]} ${p[1]}A${r} ${r} 0 ${b-a>180?1:0} 1 ${q[0]} ${q[1]}`};
+const el=(t,a,p)=>{const e=document.createElementNS(NS,t);for(const k in a)e.setAttribute(k,a[k]);p.appendChild(e);return e};
+const CL=[200,260],CR=[800,260],R=165,A0=165,SW=210,ang=(v,m)=>A0+v/m*SW;
+function dial(g,c,max,major,minor,red){
+  el("path",{d:arc(c,R+10,A0,A0+SW),class:"trk"},g);
+  if(red)el("path",{d:arc(c,R+10,ang(red,max),A0+SW),class:"rd"},g);
+  for(let v=0;v<=max+1e-6;v+=minor){
+    const mj=Math.abs(v/major-Math.round(v/major))<1e-6,d=ang(v,max),a=pt(c,R,d),b=pt(c,R-(mj?18:9),d);
+    el("line",{x1:a[0],y1:a[1],x2:b[0],y2:b[1],class:"tk"+(mj?" mj":"")+(red&&v>=red?" rd":"")},g);
+    if(mj){const l=pt(c,R-38,d);el("text",{x:l[0],y:l[1],class:"lb"},g).textContent=v}
+  }
+}
+const KMIN=-10,KMAX=15,angK=v=>A0+(v-KMIN)/(KMAX-KMIN)*SW;
+function dialC(g,c){
+  el("path",{d:arc(c,R+10,A0,A0+SW),class:"trk"},g);
+  el("path",{d:arc(c,R+10,A0,angK(0)),class:"trk",style:"stroke:#14391f"},g);
+  for(let v=KMIN;v<=KMAX;v+=2.5){
+    const mj=v%5==0,d=angK(v),a=pt(c,R,d),b=pt(c,R-(mj?18:9),d);
+    el("line",{x1:a[0],y1:a[1],x2:b[0],y2:b[1],class:"tk"+(mj?" mj":"")+(v<0?" rg":"")},g);
+    if(mj){const l=pt(c,R-38,d);el("text",{x:l[0],y:l[1],class:"lb"},g).textContent=(v<0?"−":"")+Math.abs(v)}
+  }
+}
+dial($("gL"),CL,45,5,1,0);dialC($("gR"),CR);
+const number=(n,d=0)=>n==null?"—":n.toLocaleString("tr-TR",{maximumFractionDigits:d});
+const metric=(n,unit,d=0)=>n==null?"—":number(n,d)+" "+unit;
+const streetTiles=new Map(), zoom=16, size=256, world=2**zoom;
+function mapPoint(lat,lon){
+  const phi=Math.max(-85.0511,Math.min(85.0511,lat))*Math.PI/180;
+  const x=(lon+180)/360*world*size;
+  const y=(1-Math.asinh(Math.tan(phi))/Math.PI)/2*world*size;
+  return [x,y];
+}
+function updateStreets(lat,lon){
+  if(!Number.isFinite(lat)||!Number.isFinite(lon)){
+    for(const tile of streetTiles.values())tile.remove();
+    streetTiles.clear();
+    return;
+  }
+  const [x,y]=mapPoint(lat,lon);
+  const visible=new Set();
+  for(let tx=Math.floor((x-115)/size);tx<=Math.floor((x+115)/size);tx++){
+    for(let ty=Math.floor((y-95)/size);ty<=Math.floor((y+95)/size);ty++){
+      if(ty<0||ty>=world)continue;
+      const key=tx+"/"+ty;
+      visible.add(key);
+      let tile=streetTiles.get(key);
+      if(!tile){
+        tile=el("image",{width:size,height:size},$("streetTiles"));
+        streetTiles.set(key,tile);
+        tile.addEventListener("load",()=>{tile.dataset.loaded="true"});
+        tile.addEventListener("error",()=>{tile.dataset.retryAt=Date.now()+30000});
+      }
+      if(!tile.hasAttribute("href") || (tile.dataset.retryAt && Number(tile.dataset.retryAt)<=Date.now())){
+        delete tile.dataset.retryAt;
+        tile.setAttribute("href","https://tile.openstreetmap.org/"+zoom+"/"+((tx%world+world)%world)+"/"+ty+".png");
+      }
+      tile.setAttribute("x",500+tx*size-x);
+      tile.setAttribute("y",205+ty*size-y);
+    }
+  }
+  for(const [key,tile] of streetTiles)if(!visible.has(key)){tile.remove();streetTiles.delete(key)}
+}
+function updateCluster(data){
+  const speed=data.speed, power=data.power;
+  const a=ang(Math.max(0,Math.min(45,speed??0)),45);
+  const b=angK(Math.max(KMIN,Math.min(KMAX,power??0)));
+  $("nL").setAttribute("transform",`translate(${CL}) rotate(${a})`);
+  $("nR").setAttribute("transform",`translate(${CR}) rotate(${b})`);
+  $("nL").style.visibility=speed==null?"hidden":"visible";
+  $("nR").style.visibility=power==null?"hidden":"visible";
+  $("fL").setAttribute("d",speed>0.4?arc(CL,R+10,A0,a):"");
+  const zero=angK(0);
+  $("fR").setAttribute("d",Math.abs(power)>0.05?arc(CR,R+10,Math.min(b,zero),Math.max(b,zero)):"");
+  $("fR").style.stroke=power<0?"#3df06a":"";
+  $("spd").textContent=number(speed);
+  $("gr").textContent=number(power,1);
+  $("rpm").textContent=power<0?"kW · geri kazanım":"kW";
+  $("trip").textContent="Yolculuk "+metric(data.trip,"km",1);
+  $("avg").textContent="Ort. "+metric(data.consumption,"kWh/100 km",1);
+  $("tot").textContent="Toplam "+metric(data.odometer,"km",1);
+  $("rng").textContent=metric(data.range,"km");
+  $("rgt").textContent=metric(data.regen,"Wh",1);
+  $("pw").textContent=data.soc==null?"—":"%"+number(data.soc);
+  $("bar").setAttribute("width",Math.max(0,Math.min(100,data.soc??0))*1.2);
+  $("md").textContent=data.charging?"Şarj oluyor":data.gear?"Vites "+data.gear:"BM+";
+  $("tEB").classList.remove("on");
+  const charging=data.live && data.charging;
+  $("brakeAlert").setAttribute("visibility",data.live && data.brake===true && !charging?"visible":"hidden");
+  $("chargeAlert").setAttribute("visibility",charging?"visible":"hidden");
+  const minutes=data.chargeMinutes;
+  $("chargeDetail").textContent=minutes==null?"—":Math.floor(minutes/60)+" sa "+minutes%60+" dk";
+  $("chargeBattery").textContent=data.soc==null?"":"Batarya  %"+number(data.soc);
+  $("chargeBrake").textContent=data.brake===true?"El freni çekili":"";
+
+  updateStreets(data.latitude,data.longitude);
+  const streetVisible=[...streetTiles.values()].some(tile=>tile.dataset.loaded==="true");
+  const hasCenter=Number.isFinite(data.latitude)&&Number.isFinite(data.longitude);
+  const center=hasCenter?mapPoint(data.latitude,data.longitude):null;
+  const worldWidth=world*size;
+  const track=center?(data.track??[]).map(([lat,lon])=>{
+    const [x,y]=mapPoint(lat,lon);
+    const dx=((x-center[0]+worldWidth*1.5)%worldWidth)-worldWidth/2;
+    return [500+dx,205+y-center[1]];
+  }):[];
+  $("gpsTrack").setAttribute("points",track.map(p=>p.join(",")).join(" "));
+  $("gpsDot").setAttribute("visibility",hasCenter?"visible":"hidden");
+  $("gps").textContent=data.gps?(streetVisible?"":"Sokak katmanı bekleniyor"):hasCenter&&!data.driving?"Son GPS izi":"GPS bekleniyor";
+  const warning=!data.live?"BM+ verisi bekleniyor":
+    data.brake===true?"":
+    data.ready===false&&!data.charging?"Araç hazır değil":"";
+  $("warning").textContent=warning;
+  $("warning").style.fill=data.brake===true && data.live?"#ff6259":"#ffb020";
+  $("clk").textContent=new Date().toLocaleTimeString("tr-TR",{hour:"2-digit",minute:"2-digit"});
+  document.querySelector("svg").setAttribute("aria-label","Hız "+metric(speed,"km/saat")+", güç "+metric(power,"kW",1));
+}
+updateCluster({});
+</script>
+</body>
+</html>

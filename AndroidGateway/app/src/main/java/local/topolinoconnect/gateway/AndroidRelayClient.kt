@@ -18,13 +18,20 @@ object AndroidRelayClient {
     private const val ACCESS_KEY = "access_key"
     private const val ENABLED = "enabled"
     private const val POST_INTERVAL_MS = 1_000L
+    private const val ROUTE_SYNC_INTERVAL_MS = 60_000L
 
     private val random = SecureRandom()
     private val worker = Executors.newSingleThreadExecutor { task ->
         Thread(task, "topolino-ios-relay").apply { isDaemon = true }
     }
+    private val routeWorker = Executors.newSingleThreadScheduledExecutor { task ->
+        Thread(task, "topolino-route-sync").apply { isDaemon = true }
+    }
     private val gate = Any()
+    private val routeGate = Any()
     private var lastQueuedAt = 0L
+    private var lastRouteSyncAt: Long? = null
+    private var routeSyncScheduled = false
     private var pendingPayload: ByteArray? = null
     private var workerRunning = false
 
@@ -51,12 +58,21 @@ object AndroidRelayClient {
     fun setEnabled(context: Context, enabled: Boolean) {
         context.applicationContext.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
             .edit().putBoolean(ENABLED, enabled).apply()
-        GatewayRuntime.iosRelayStatus = if (enabled) "Açık · ESP verisi bekleniyor" else "iOS aktarımı kapalı"
+        GatewayRuntime.iosRelayStatus = if (enabled) "Açık · BM verisi bekleniyor" else "iOS aktarımı kapalı"
+        if (enabled) queueRouteSync(context)
     }
 
-    fun publishIfEnabled(context: Context, can: JSONObject) {
+    fun publishBmIfEnabled(context: Context, received: java.time.Instant) {
         val appContext = context.applicationContext
-        if (!isEnabled(appContext) || can.optBoolean("simulation", false)) return
+        if (!isEnabled(appContext) ||
+            GatewayConfig.inputMode(appContext) != GatewayConfig.InputMode.VLINKER_BM) return
+
+        val can = GatewayRuntime.espCan
+            ?.takeIf { GatewayRuntime.hasFreshTelemetry() && it.optString("source").startsWith("BM BLE") &&
+                !it.optBoolean("simulation") }
+            ?.let { JSONObject(it.toString()) }
+            ?: JSONObject().put("canLive", false).put("source", "BM BLE · ham CAN")
+        if (!can.has("timestamp")) can.put("timestamp", received.toString())
 
         val now = android.os.SystemClock.elapsedRealtime()
         synchronized(gate) {
@@ -69,20 +85,91 @@ object AndroidRelayClient {
         }
     }
 
-    /** Sends unresolved raw frames too, using the relay's frame-only envelope shape. */
-    fun publishRawFrameUpdate(context: Context) {
-        val sample = GatewayRuntime.espCan?.let { JSONObject(it.toString()) } ?: JSONObject()
-            .put("canLive", false)
-            .put("source", "Android raw CAN frames")
-        sample.put("timestamp", java.time.Instant.now().toString())
-        publishIfEnabled(context, sample)
+    /** Best-effort, throttled synchronization of opt-in Android route history with the shared iOS relay. */
+    fun queueRouteSync(context: Context) {
+        val appContext = context.applicationContext
+        if (!isEnabled(appContext)) return
+        synchronized(routeGate) {
+            if (routeSyncScheduled) return
+            val now = android.os.SystemClock.elapsedRealtime()
+            val delay = lastRouteSyncAt?.let { (ROUTE_SYNC_INTERVAL_MS - (now - it)).coerceAtLeast(0L) } ?: 0L
+            routeSyncScheduled = true
+            routeWorker.schedule({
+                synchronized(routeGate) {
+                    routeSyncScheduled = false
+                    lastRouteSyncAt = android.os.SystemClock.elapsedRealtime()
+                }
+                if (isEnabled(appContext) && !syncRoutes(appContext)) queueRouteSync(appContext)
+            }, delay, java.util.concurrent.TimeUnit.MILLISECONDS)
+        }
+    }
+
+    private fun syncRoutes(context: Context): Boolean {
+        var connection: HttpURLConnection? = null
+        try {
+            connection = (URL("$ENDPOINT/api/v1/vehicle/routes").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 7_000
+                readTimeout = 7_000
+                setRequestProperty("X-Topolino-Key", accessKey(context))
+                setRequestProperty("Accept", "application/json")
+            }
+            val status = connection.responseCode
+            if (status !in 200..299) {
+                GatewayRuntime.routeSyncStatus = "Rotalar alınamadı · HTTP $status"
+                return status in 400..499 && status != 429
+            }
+            val remote = connection.inputStream.bufferedReader().use { it.readText() }
+            RouteHistoryStore.mergeRemote(context, RouteHistorySnapshot.fromJson(JSONObject(remote)))
+        } catch (_: Exception) {
+            GatewayRuntime.routeSyncStatus = "Rota eşitleme bekliyor · internet bağlantısı gerekli"
+            return false
+        } finally {
+            connection?.disconnect()
+        }
+
+        connection = null
+        try {
+            val fullSnapshot = RouteHistoryStore.snapshot(context)
+            val perTripPointBudget = (5_000 / fullSnapshot.trips.size.coerceAtLeast(1)).coerceAtLeast(2)
+            val relayTrips = fullSnapshot.trips.map { trip ->
+                if (trip.points.size <= perTripPointBudget) trip else {
+                    val sampled = (0 until perTripPointBudget).map { index ->
+                        trip.points[index * (trip.points.lastIndex) / (perTripPointBudget - 1).coerceAtLeast(1)]
+                    }.distinctBy { it.timestamp }
+                    trip.copy(points = sampled)
+                }
+            }
+            val payload = RouteHistorySnapshot(relayTrips, fullSnapshot.lastParkedLocation, fullSnapshot.lastParkedAt, fullSnapshot.deletedTripIds)
+                .toJson().toString().toByteArray(Charsets.UTF_8)
+            connection = (URL("$ENDPOINT/api/v1/vehicle/routes").openConnection() as HttpURLConnection).apply {
+                requestMethod = "PUT"
+                connectTimeout = 7_000
+                readTimeout = 7_000
+                doOutput = true
+                setRequestProperty("X-Topolino-Key", accessKey(context))
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                setRequestProperty("Accept", "application/json")
+                setFixedLengthStreamingMode(payload.size)
+            }
+            connection.outputStream.use { it.write(payload) }
+            val status = connection.responseCode
+            GatewayRuntime.routeSyncStatus = if (status in 200..299) "Rotalar iOS ile eşitlendi" else "Rota eşitleme başarısız · HTTP $status"
+            return status in 200..299 || (status in 400..499 && status != 429)
+        } catch (error: Exception) {
+            GatewayRuntime.routeSyncStatus = "Rota eşitleme bekliyor · ${error.localizedMessage ?: "internet bağlantısı gerekli"}"
+            return false
+        } finally {
+            connection?.disconnect()
+        }
     }
 
     private fun buildEnvelope(can: JSONObject): String {
         val latestFrames = GatewayRuntime.canFrames
         val frameTail = JSONArray()
         for (i in 0 until min(10, latestFrames.length())) {
-            latestFrames.optJSONObject(i)?.let { frameTail.put(JSONObject(it.toString())) }
+            latestFrames.optJSONObject(i)?.takeIf { it.optString("source") == "bm_ble" }
+                ?.let { frameTail.put(JSONObject(it.toString())) }
         }
 
         val telemetry = JSONObject(can.toString())

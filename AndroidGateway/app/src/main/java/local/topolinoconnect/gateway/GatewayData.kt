@@ -13,7 +13,12 @@ object GatewayRuntime {
     @Volatile var status: String = "Henüz tarama başlatılmadı"
     @Volatile var espCanRssi: Int? = null
     @Volatile var gattFrameStatus: String = "CAN çerçeve yayını bekleniyor"
-    @Volatile var iosRelayStatus: String = "Açık · ESP verisi bekleniyor"
+    @Volatile var iosRelayStatus: String = "Açık · BM verisi bekleniyor"
+    @Volatile var routeSyncStatus: String = "Rota eşitlemesi bekleniyor"
+    @Volatile var vehicleVin: String? = null
+        private set
+    private val vinDecoder = TopolinoVin()
+    private val vinIds = setOf("0x710", "0x711", "0x712")
     @Volatile var canFrameCount: Long = 0
     @Volatile var resolvedFrameCount: Long = 0
     @Volatile var unresolvedFrameCount: Long = 0
@@ -27,19 +32,22 @@ object GatewayRuntime {
     @Volatile var sessionRegenCandidateKwh = 0.0
     @Volatile var sessionEstimatedDriveEnergyKwh: Double? = null
     @Volatile var sessionEstimatedConsumptionKwhPer100Km: Double? = null
+    @Volatile var speedFrameAtMs: Long = 0L
 
     private var lastSessionOdometerKm: Double? = null
     private var sessionSpeedIntegral = 0.0
     private var sessionSpeedSeconds = 0.0
     private var lastPowerFrameAtMs: Long? = null
-    private var lastSpeedFrameAtMs: Long? = null
+    private var bmMotionAtMs: Long? = null
+    private var previousSpeedFrameAtMs: Long? = null
+    private var previousSpeedKmh: Double? = null
     private var smoothedCanPowerKw: Double? = null
     private var estimatedTripActive = false
     private var estimatedTripStartOdometerKm: Double? = null
     private var estimatedTripStartSoc: Double? = null
 
     @Synchronized
-    fun acceptCanSample(sample: JSONObject, nowMs: Long = System.currentTimeMillis()) {
+    fun acceptCanSample(sample: JSONObject, nowMs: Long = System.currentTimeMillis(), elapsedMs: Long? = null, speedSampleFresh: Boolean = true) {
         val odometer = sample.optFiniteDouble("odometerKm")
         val speed = sample.optFiniteDouble("speedKmh")
         val isPackFrame = sample.optString("source").endsWith("0x580")
@@ -83,45 +91,107 @@ object GatewayRuntime {
             }
         }
 
-        if (isSpeedFrame && speed != null) {
-            lastSpeedFrameAtMs?.let { previousAt ->
-                val elapsedSeconds = ((nowMs - previousAt).coerceIn(0L, 2_000L)) / 1_000.0
-                if (elapsedSeconds > 0) {
-                    sessionSpeedIntegral += speed * elapsedSeconds
+        if (isSpeedFrame && !speedSampleFresh) {
+            previousSpeedFrameAtMs = null
+            previousSpeedKmh = null
+        }
+        if (isSpeedFrame && speed != null && speedSampleFresh) {
+            bmMotionAtMs = elapsedMs
+            speedFrameAtMs = nowMs
+            val speedClock = elapsedMs ?: nowMs
+            previousSpeedFrameAtMs?.let { previousAt ->
+                val previous = previousSpeedKmh ?: 0.0
+                val delta = speedClock - previousAt
+                if (speed > 0 && previous > 0 && delta in 1..5_000) {
+                    val elapsedSeconds = delta / 1_000.0
+                    sessionSpeedIntegral += (previous + speed) / 2 * elapsedSeconds
                     sessionSpeedSeconds += elapsedSeconds
                     sessionAverageSpeedKmh = sessionSpeedIntegral / sessionSpeedSeconds
                 }
             }
-            lastSpeedFrameAtMs = nowMs
+            previousSpeedFrameAtMs = speedClock
+            previousSpeedKmh = speed
         }
-        if (isPackFrame && powerKw != null) {
+        val isBM = sample.optString("source").startsWith("BM BLE")
+        val powerClock = elapsedMs ?: nowMs
+        if (isBM && isPackFrame && !sample.optBoolean("powerSampleFresh")) lastPowerFrameAtMs = null
+        if (isPackFrame && powerKw != null && (!isBM || sample.optBoolean("powerSampleFresh"))) {
             lastPowerFrameAtMs?.let { previousAt ->
-                val elapsedSeconds = ((nowMs - previousAt).coerceIn(0L, 2_000L)) / 1_000.0
+                val delta = powerClock - previousAt
+                val elapsedSeconds = if (isBM && delta !in 1..2_000) 0.0 else delta.coerceIn(0L, 2_000L) / 1_000.0
                 if (elapsedSeconds > 0) {
-                    val energyKwh = powerKw * elapsedSeconds / 3_600.0
+                    val energyKwh = (if (isBM) rawPowerKw ?: powerKw else powerKw) * elapsedSeconds / 3_600.0
                     if (energyKwh >= 0) sessionEnergyOutKwh += energyKwh else {
                         sessionEnergyInKwh += -energyKwh
-                        if ((speed ?: 0.0) > 0.5) sessionRegenCandidateKwh += -energyKwh
+                        val recentMotion = (speed ?: 0.0) > 0.5 &&
+                            (!isBM || bmMotionAtMs?.let { powerClock - it in 0..5_000 } == true)
+                        if (recentMotion) sessionRegenCandidateKwh += -energyKwh
                     }
                 }
             }
-            lastPowerFrameAtMs = nowMs
+            lastPowerFrameAtMs = powerClock
         }
     }
 
     @Synchronized
-    fun addCanFrame(frame: JSONObject, resolved: Boolean) {
-        canFrameCount += 1
-        if (resolved) resolvedFrameCount += 1 else unresolvedFrameCount += 1
-        frame.put("resolved", resolved)
+    fun addCanFrame(frame: JSONObject, resolved: Boolean) = addCanFrames(listOf(frame to resolved))
+
+    @Synchronized
+    fun addCanFrames(frames: List<Pair<JSONObject, Boolean>>) {
+        for ((frame, resolved) in frames) {
+            val id = frame.optString("id")
+            if (vehicleVin == null && id in vinIds &&
+                !frame.optBoolean("extended") && !frame.optBoolean("simulation")) {
+                val received = runCatching { Instant.parse(frame.optString("timestamp")).toEpochMilli() }.getOrNull()
+                if (received != null) vehicleVin = vinDecoder.accept(id, frame.optString("data"), received)
+            }
+            canFrameCount++
+            if (resolved) resolvedFrameCount++ else unresolvedFrameCount++
+            frame.put("resolved", resolved)
+        }
         val next = JSONArray()
-        next.put(frame)
-        val limit = 120
+        for ((frame, _) in frames.asReversed().take(120)) next.put(frame)
         val previous = canFrames
-        for (index in 0 until minOf(previous.length(), limit - 1)) {
-            previous.optJSONObject(index)?.let { next.put(JSONObject(it.toString())) }
+        for (index in 0 until minOf(previous.length(), 120 - next.length())) {
+            previous.optJSONObject(index)?.let(next::put)
         }
         canFrames = next
+    }
+
+    internal val gaugeSignals = GaugeSignals()
+
+    @Synchronized
+    fun pauseBmTiming() {
+        gaugeSignals.clear()
+        vinDecoder.reset()
+        lastPowerFrameAtMs = null
+        previousSpeedFrameAtMs = null
+        previousSpeedKmh = null
+        speedFrameAtMs = 0L
+        bmMotionAtMs = null
+    }
+
+    @Synchronized
+    fun clearVehicleVin() {
+        vinDecoder.reset()
+        vehicleVin = null
+    }
+
+    @Synchronized
+    fun resetCanInput() {
+        gaugeSignals.clear()
+        clearVehicleVin()
+        espCan = null
+        espCanAt = null
+        espCanRssi = null
+        lastTelemetryAt = null
+        vehicleSnapshot = null
+        canFrames = JSONArray()
+        canFrameCount = 0
+        resolvedFrameCount = 0
+        unresolvedFrameCount = 0
+        canFrameLogPath = ""
+        resetSessionMetrics()
     }
 
     @Synchronized
@@ -137,7 +207,10 @@ object GatewayRuntime {
         sessionSpeedIntegral = 0.0
         sessionSpeedSeconds = 0.0
         lastPowerFrameAtMs = null
-        lastSpeedFrameAtMs = null
+        previousSpeedFrameAtMs = null
+        previousSpeedKmh = null
+        speedFrameAtMs = 0L
+        bmMotionAtMs = null
         smoothedCanPowerKw = null
         lastSessionOdometerKm = espCan?.optFiniteDouble("odometerKm")
         estimatedTripActive = false

@@ -45,6 +45,7 @@ final class VehicleStore: ObservableObject {
     @Published var lastParkedAt: Date?
     @Published var savedTrips: [VehicleTrip] = []
     @Published private(set) var routeHistoryRevision = 0
+    private(set) var deletedTripIDs: Set<String> = []
     @Published private(set) var chargeSessions: [ChargeSession] = []
 
     private let persistenceQueue = DispatchQueue(label: "local.topolinoconnect.vehicle-storage", qos: .utility)
@@ -54,6 +55,7 @@ final class VehicleStore: ObservableObject {
     private let chargeSessionsURL: URL
     private var activeChargeSessionID: String?
     private var lastGatewayChargeSampleTimestamp: String?
+    private var lastChargeObservation: Date?
     private var estimateTicker: AnyCancellable?
 
     private init() {
@@ -64,6 +66,7 @@ final class VehicleStore: ObservableObject {
         tripsBackupURL = directory.appendingPathComponent("vehicle_trips.backup.json")
         chargeSessionsURL = directory.appendingPathComponent("charge_sessions.json")
         loadChargeSessions()
+        loadDeletedTripIDs()
         loadVehicleTrips()
         loadLastParkedLocation()
         estimateTicker = Timer.publish(every: 30, on: .main, in: .common)
@@ -77,18 +80,37 @@ final class VehicleStore: ObservableObject {
     }
 
     @MainActor
-    func replaceAndroidRouteData(trips remoteTrips: [VehicleTrip], parkedLocation: TripLocationPoint?, parkedAt: Date?) {
-        let sortedTrips = remoteTrips.sorted { $0.startedAt > $1.startedAt }
-        savedTrips = sortedTrips
-        if let parkedLocation { lastParkedLocation = parkedLocation }
-        if let parkedAt { lastParkedAt = parkedAt }
+    func replaceAndroidRouteData(trips remoteTrips: [VehicleTrip], deletedTripIDs remoteDeletedTripIDs: [String] = [], parkedLocation: TripLocationPoint?, parkedAt: Date?) {
+        deletedTripIDs.formUnion(remoteDeletedTripIDs)
+        let candidates = (remoteTrips + savedTrips).filter { !deletedTripIDs.contains($0.id) }
+        savedTrips = Dictionary(grouping: candidates, by: \.id).values.compactMap { copies in
+            guard var trip = copies.max(by: { left, right in
+                if (left.endedAt == nil) != (right.endedAt == nil) { return left.endedAt == nil }
+                if left.points.count != right.points.count { return left.points.count < right.points.count }
+                return false
+            }) else { return nil }
+            trip.startOdometerKm = trip.startOdometerKm ?? copies.compactMap(\.startOdometerKm).first
+            trip.startBatteryPercent = trip.startBatteryPercent ?? copies.compactMap(\.startBatteryPercent).first
+            trip.endBatteryPercent = trip.endBatteryPercent ?? copies.compactMap(\.endBatteryPercent).first
+            return trip
+        }.sorted { $0.startedAt > $1.startedAt }
+        persistDeletedTripIDs()
+        if let parkedLocation {
+            let remoteParkTime = parkedAt ?? parkedLocation.timestamp
+            if lastParkedAt.map({ remoteParkTime >= $0 }) ?? true {
+                lastParkedLocation = parkedLocation
+                lastParkedAt = remoteParkTime
+            }
+        }
         persistVehicleTrips()
         persistParkedLocation()
     }
 
     @MainActor
     func acceptGatewayChargeSample(charging: Bool?, batteryPercent: Double?, odometerKm: Double?, timestamp: String, at date: Date) {
-        guard let charging, timestamp != lastGatewayChargeSampleTimestamp else { return }
+        guard let charging, timestamp != lastGatewayChargeSampleTimestamp,
+              lastChargeObservation.map({ date >= $0 }) ?? true else { return }
+        lastChargeObservation = date
         lastGatewayChargeSampleTimestamp = timestamp
 
         if charging {
@@ -97,12 +119,12 @@ final class VehicleStore: ObservableObject {
                 let gap = date.timeIntervalSince(chargeSessions[index].lastObservedAt)
                 if gap > Self.chargeSessionObservationGapLimit {
                     chargeSessions[index].endedAt = chargeSessions[index].lastObservedAt
-                    chargeSessions[index].endReason = "Bağlantı kesildi · son ESP kaydı"
+                    chargeSessions[index].endReason = "Bağlantı kesildi · son CAN kaydı"
                     activeChargeSessionID = nil
                 } else {
                     chargeSessions[index].lastObservedAt = date
-                    chargeSessions[index].endBatteryPercent = batteryPercent
-                    chargeSessions[index].endOdometerKm = odometerKm
+                    chargeSessions[index].endBatteryPercent = batteryPercent ?? chargeSessions[index].endBatteryPercent
+                    chargeSessions[index].endOdometerKm = odometerKm ?? chargeSessions[index].endOdometerKm
                 }
             }
             if activeChargeSessionID == nil {
@@ -125,7 +147,7 @@ final class VehicleStore: ObservableObject {
             let gap = date.timeIntervalSince(previous)
             chargeSessions[index].endedAt = gap <= Self.chargeSessionObservationGapLimit ? date : previous
             chargeSessions[index].endReason = gap > Self.chargeSessionObservationGapLimit
-                ? "Bağlantı kesildi · son ESP kaydı"
+                ? "Bağlantı kesildi · son CAN kaydı"
                 : ((batteryPercent ?? 0) >= 99 ? "Şarj tamamlandı" : "Şarj durumu sona erdi")
             if gap <= Self.chargeSessionObservationGapLimit {
                 chargeSessions[index].endBatteryPercent = batteryPercent ?? chargeSessions[index].endBatteryPercent
@@ -137,8 +159,10 @@ final class VehicleStore: ObservableObject {
     }
 
     func deleteSavedTrip(id: String) {
+        deletedTripIDs.insert(id)
         savedTrips.removeAll { $0.id == id }
         routeHistoryRevision += 1
+        persistDeletedTripIDs()
         persistVehicleTrips()
     }
 
@@ -150,6 +174,7 @@ final class VehicleStore: ObservableObject {
         decoder.dateDecodingStrategy = .iso8601
         chargeSessions = (try? decoder.decode([ChargeSession].self, from: data)) ?? []
         activeChargeSessionID = chargeSessions.first(where: { $0.endedAt == nil })?.id
+        lastChargeObservation = chargeSessions.map { max($0.lastObservedAt, $0.endedAt ?? $0.lastObservedAt) }.max()
     }
 
     private func persistChargeSessions() {
@@ -178,8 +203,16 @@ final class VehicleStore: ObservableObject {
             loadedFromBackup = trips != nil
         }
         guard let trips else { return }
-        savedTrips = trips.sorted { $0.startedAt > $1.startedAt }
+        savedTrips = trips.filter { !deletedTripIDs.contains($0.id) }.sorted { $0.startedAt > $1.startedAt }
         if loadedFromBackup { NSLog("Rotalar yedek kayıttan kurtarıldı") }
+    }
+
+    private func loadDeletedTripIDs() {
+        deletedTripIDs = Set(UserDefaults.standard.stringArray(forKey: "topolino.deletedTripIDs") ?? [])
+    }
+
+    private func persistDeletedTripIDs() {
+        UserDefaults.standard.set(Array(deletedTripIDs), forKey: "topolino.deletedTripIDs")
     }
 
     private func persistVehicleTrips() {
