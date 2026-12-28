@@ -1,6 +1,6 @@
 # MyCitroën Port (Topolino test app)
 
-This is a separate SwiftUI test target for iPhone, WidgetKit, and Apple Watch. It is not the ESP firmware or Android app. The iOS target presents vehicle data from its local BLE components and can receive data forwarded by Android through the HTTPS relay.
+SwiftUI app for iPhone, WidgetKit and Apple Watch. Vehicle telemetry and GPS route history come from Android Gateway through the authenticated HTTPS relay. iOS can display the latest relay BM+ sample when the vehicle goes offline.
 
 ## Main components
 
@@ -13,7 +13,7 @@ This is a separate SwiftUI test target for iPhone, WidgetKit, and Apple Watch. I
 
 ## Route history
 
-Android Gateway is the location recorder. iOS reads and caches the authenticated Android route snapshot; it does not request iPhone location permission or collect a second route. The two apps merge routes by ID and sync deletion IDs so a route removed on either device stays removed after synchronization. Enable route recording and precise location on Android; routes sync to iOS when the relay and internet are available.
+Android Gateway is the location recorder. iOS reads and caches authenticated route snapshots and merges them by ID. It can show measured and estimated battery efficiency across completed trips. The two apps merge routes by ID and sync deletion IDs so a route removed on either device stays removed after synchronization. Enable route recording and precise location on Android; routes sync to iOS when the relay and internet are available.
 - `project.yml`: XcodeGen project description; `MyCitroenPort.xcodeproj/` is the generated Xcode project.
 
 ## Build

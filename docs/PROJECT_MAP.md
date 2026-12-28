@@ -7,22 +7,22 @@ This repository contains the Android Gateway, Mac CAN monitor, iOS/watch app, op
 ## Data path
 
 ```text
-Vehicle CAN bus → MCP2515 listen-only → ESP32
-  ├─ BLE snapshot and raw CAN notifications → Android Gateway
-  ├─ USB serial at 115200 baud → Android Gateway (OTG)
-  └─ USB serial at 115200 baud → Mac CAN Monitor
+Vehicle CAN → vLinker BM+ BLE
+  ├─ Android Gateway → gauge, CAN decode, optional GPS route recording
+  │                    └─ optional HTTPS relay → iOS app, widget and Watch
+  └─ Mac CAN Monitor → live BM+ frames and power balance
 
-Android Gateway → optional HTTPS relay → iOS app
+ESP32 + MCP2515 firmware is maintained in the separate TopolinoInfoDisplay repository.
 ```
 
-Android input selection is exclusive: Bluetooth or USB-OTG. Both paths feed the same CAN decoder and vehicle snapshot. The iOS app receives data through the optional relay.
+Android and Mac monitor BM+ passively. The Android relay keeps the latest sample available to iOS when live telemetry stops. Android records opted-in routes and synchronizes route snapshots with iOS through the relay.
 
 ## Component ownership
 
 | Path | Responsibility |
 |---|---|
-| `AndroidGateway/app/src/main` | Android UI, BLE service, OTG serial reader, CAN decoder and capture |
-| `AndroidGateway/app/src/test` | Decoder and serial line parser tests |
+| `AndroidGateway/app/src/main` | Android UI, BM+ BLE service, CAN decoder, gauge, route history and capture |
+| `AndroidGateway/app/src/test` | Decoder, BM+ and route tests |
 | `AndroidGateway/relay/cloudflare` | Worker, D1 schema/migrations and worker tests |
 | `Sources/AmiCANDecoder.swift` | Swift CAN frame interpretation helpers |
 | `Sources/MCP2515SerialMonitor.swift` | Mac serial port and CAN frame stream |
@@ -33,8 +33,8 @@ Android input selection is exclusive: Bluetooth or USB-OTG. Both paths feed the 
 ## Change guide
 
 - CAN signal interpretation belongs in Android `TopolinoCanDecoder.kt` and Swift `AmiCANDecoder.swift`. Update matching fixtures when the evidence supports a change.
-- USB serial line parsing belongs in `MacCanSerialFrameParser.kt` and `MCP2515SerialMonitor.swift`.
-- Android BLE connection lifecycle belongs in `GatewayService.kt`; USB lifecycle belongs in `UsbCanActivity.kt`.
+- BM+ BLE lifecycle belongs in `BmCanConnection.kt` and `BMLiveMonitor.swift`.
+- Android BM+ BLE connection lifecycle belongs in `GatewayService.kt` and `BmCanConnection.kt`.
 - iOS relay compatibility spans `AndroidRelayClient.kt`, the Worker and `MyCitroenPort/Sources/AndroidGatewayClient.swift`.
 - Keep decoding math out of UI views. Keep unknown values null/raw and retain candidate labels for uncertain CAN fields.
 

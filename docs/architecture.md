@@ -4,20 +4,22 @@
 
 ```mermaid
 flowchart LR
-  Car[Topolino CAN bus] --> MCP[MCP2515 listen-only]
-  MCP --> ESP[ESP32 firmware]
-  ESP -->|BLE snapshot + CAN notifications| Android[Android Gateway]
-  ESP -->|USB serial 115200| Android
-  ESP -->|USB serial 115200| Mac[Mac CAN Monitor]
+  Car[Topolino / Ami CAN] --> BM[vLinker BM+]
+  BM -->|BLE passive CAN| Android[Android Gateway]
+  BM -->|BLE passive CAN| Mac[Mac CAN Monitor]
+  Android --> Gauge[Landscape gauge]
+  Android -->|opt-in GPS| Routes[Local route history]
   Android -->|optional HTTPS relay| Worker[Cloudflare Worker + D1]
-  Worker --> iOS[iOS app]
+  Worker --> iOS[iOS app, widget and Watch]
 ```
 
-Android selects a single input source. Bluetooth and USB-OTG never run together. Both Android paths decode CAN frames locally and update the same vehicle snapshot. USB-OTG consumes the same serial frame stream as the Mac monitor. The optional relay forwards Android data to iOS.
+Android and Mac listen to BM+ passively. Android decodes frames, presents a gauge and optionally records routes. The relay forwards live data and the latest BM+ sample to iOS. Route snapshots sync through the same authenticated relay.
+
+ESP32 + MCP2515 firmware lives in the separate TopolinoInfoDisplay repository.
 
 ## Signal confidence
 
-The application receives CAN frames from the ESP. The CAN decoder interprets known IDs such as `0x580`, `0x581`, `0x582`, `0x593`, `0x594`, `0x713`, and `0x714`. Some bit positions have conflicting community references; those fields stay labeled as candidates until confirmed against a live frame and vehicle display. Unknown frames remain available as raw data.
+Android and Mac receive CAN frames from vLinker BM+. The CAN decoder interprets known IDs such as `0x580`, `0x581`, `0x582`, `0x593`, `0x594`, `0x713`, and `0x714`. Some bit positions have conflicting community references; those fields stay labeled as candidates until confirmed against a live frame and vehicle display. Unknown frames remain available as raw data.
 
 The firmware listens at 500 kbit/s and does not send CAN commands. The CAN hardware and vehicle connection require the correct board wiring and common ground. Firmware compilation verifies the source builds; it does not verify physical wiring, CAN reception, radio range, or a decoded signal's meaning.
 
