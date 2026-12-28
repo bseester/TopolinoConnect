@@ -3,22 +3,22 @@ import UIKit
 import CoreLocation
 import MapKit
 
-/// Original dark navy and mint palette used by the first test UI.
+/// Light Topolino Connect palette shared with the product website.
 private enum CitroenTheme {
-    static let brand = Color.mint
-    static let brandBright = Color.mint
-    static let electric = Color.mint
-    static let navy = Color(red: 0.035, green: 0.055, blue: 0.105)
-    static let blueGrey = Color(red: 0.34, green: 0.44, blue: 0.56)
-    static let red = Color.orange
-    static let text = Color.white
-    static let muted = Color.white.opacity(0.72)
-    static let mutedLight = Color.gray
-    static let divider = Color.white.opacity(0.15)
-    static let surface = Color(red: 0.07, green: 0.11, blue: 0.19)
-    static let canvas = Color(red: 0.035, green: 0.055, blue: 0.105)
-    static let softSurface = Color.white.opacity(0.06)
-    static let success = Color.mint
+    static let brand = Color(hex: 0x174B3A)
+    static let brandBright = Color(hex: 0xB8EF4E)
+    static let electric = Color(hex: 0x174B3A)
+    static let navy = Color(hex: 0x142923)
+    static let blueGrey = Color(hex: 0x66756E)
+    static let red = Color(hex: 0xD65D4A)
+    static let text = Color(hex: 0x142923)
+    static let muted = Color(hex: 0x66756E)
+    static let mutedLight = Color(hex: 0x8A9890)
+    static let divider = Color(hex: 0xDCE4DC)
+    static let surface = Color(hex: 0xFFFFFF)
+    static let canvas = Color(hex: 0xF7F8F4)
+    static let softSurface = Color(hex: 0xE9EEE7)
+    static let success = Color(hex: 0x4F9B4A)
 }
 
 private extension Color {
@@ -39,7 +39,7 @@ struct MyCitroenPortApp: App {
     var body: some Scene {
         WindowGroup {
             MyCitroenShell(vehicle: vehicle, gateway: gateway, bm: bm)
-                .preferredColorScheme(.dark)
+                .preferredColorScheme(.light)
                 .onChange(of: scenePhase) { phase in
                     if phase == .active {
                         gateway.startPolling(vehicle: vehicle)
@@ -185,7 +185,7 @@ private struct MyCitroenShell: View {
                 ChargePage(vehicle: vehicle, gateway: gateway, bm: bm)
                     .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Kapat") { showChargeDetails = false } } }
             }
-             .preferredColorScheme(.dark)
+             .preferredColorScheme(.light)
         }
     }
 
@@ -308,7 +308,7 @@ private struct MyCitroenShell: View {
                         .frame(maxWidth: .infinity)
                         .frame(height: 205)
                         .padding(.horizontal, 8)
-                        .background(Color(red: 0.055, green: 0.09, blue: 0.16), in: RoundedRectangle(cornerRadius: 24))
+                        .background(Color(hex: 0xEAF3E8), in: RoundedRectangle(cornerRadius: 24))
 
                     HStack(spacing: 10) {
                         locationCard
@@ -324,7 +324,7 @@ private struct MyCitroenShell: View {
                         }.frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 16)
                     }
                     .padding(16)
-                    .background(Color(red: 0.02, green: 0.25, blue: 0.27), in: RoundedRectangle(cornerRadius: 22))
+                    .background(Color(hex: 0x174B3A), in: RoundedRectangle(cornerRadius: 22))
 
                     chargeEfficiencyCard
 
@@ -570,7 +570,7 @@ private struct MyCitroenShell: View {
         .padding(14)
         .background {
             RoundedRectangle(cornerRadius: 18)
-                .fill(LinearGradient(colors: [Color(red: 0.04, green: 0.20, blue: 0.22), CitroenTheme.surface], startPoint: .topLeading, endPoint: .bottomTrailing))
+                .fill(LinearGradient(colors: [Color(hex: 0xEAF3E8), CitroenTheme.surface], startPoint: .topLeading, endPoint: .bottomTrailing))
                 .overlay(RoundedRectangle(cornerRadius: 18).stroke(CitroenTheme.brand.opacity(0.18), lineWidth: 1))
         }
     }
@@ -602,7 +602,7 @@ private struct MyCitroenShell: View {
                 .font(.caption2).foregroundStyle(CitroenTheme.muted)
         }
         .padding(15)
-        .background(LinearGradient(colors: [Color(red: 0.04, green: 0.20, blue: 0.22), CitroenTheme.surface], startPoint: .topLeading, endPoint: .bottomTrailing), in: RoundedRectangle(cornerRadius: 18))
+        .background(LinearGradient(colors: [Color(hex: 0xEAF3E8), CitroenTheme.surface], startPoint: .topLeading, endPoint: .bottomTrailing), in: RoundedRectangle(cornerRadius: 18))
     }
 
     private func classicChargeCard(_ estimate: ESPClassicChargeEstimate) -> some View {
@@ -623,7 +623,7 @@ private struct MyCitroenShell: View {
                 .font(.caption2.monospaced()).foregroundStyle(CitroenTheme.muted)
         }
         .padding(15)
-        .background(LinearGradient(colors: [Color(red: 0.22, green: 0.14, blue: 0.04), CitroenTheme.surface], startPoint: .topLeading, endPoint: .bottomTrailing), in: RoundedRectangle(cornerRadius: 18))
+        .background(LinearGradient(colors: [Color(hex: 0xEDF3FA), CitroenTheme.surface], startPoint: .topLeading, endPoint: .bottomTrailing), in: RoundedRectangle(cornerRadius: 18))
     }
 
     private func efficiencyTint(_ kWhPer100Km: Double) -> Color {
@@ -1089,7 +1089,7 @@ private struct AndroidGatewaySettingsPage: View {
         .background(CitroenTheme.canvas)
         .navigationTitle("Android ağ geçidi")
         .navigationBarTitleDisplayMode(.inline)
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(.light)
     }
 }
 
