@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "author": "AMI OLED project",
+  "editor": "wokwi",
+  "parts": [
+    { "type": "board-esp32-devkit-c-v4", "id": "esp", "top": 0, "left": 0, "attrs": {} },
+    { "type": "wokwi-ili9341", "id": "screen", "top": -30, "left": 300, "rotate": 90, "attrs": {} },
+    { "type": "wokwi-potentiometer", "id": "speed", "top": 265, "left": 265, "attrs": { "value": "0", "label": "Virtual OBD Speed (0-120 km/h)" } },
+    { "type": "wokwi-potentiometer", "id": "battery", "top": 265, "left": 440, "attrs": { "value": "800", "label": "Virtual OBD Battery (0-100%)" } }
+  ],
+  "connections": [
+    [ "esp:5", "screen:CS", "green", [ "h0" ] ],
+    [ "esp:2", "screen:D/C", "blue", [ "h0" ] ],
+    [ "esp:23", "screen:MOSI", "orange", [ "h0" ] ],
+    [ "esp:18", "screen:SCK", "yellow", [ "h0" ] ],
+    [ "esp:5V", "screen:VCC", "red", [ "h0" ] ],
+    [ "esp:GND.1", "screen:GND", "black", [ "h0" ] ],
+    [ "esp:34", "speed:SIG", "green", [ "h0" ] ],
+    [ "esp:35", "battery:SIG", "orange", [ "h0" ] ],
+    [ "esp:3V3", "speed:VCC", "red", [ "h0" ] ],
+    [ "esp:3V3", "battery:VCC", "red", [ "h0" ] ],
+    [ "esp:GND.2", "speed:GND", "black", [ "h0" ] ],
+    [ "esp:GND.2", "battery:GND", "black", [ "h0" ] ]
+  ],
+  "dependencies": {}
+}

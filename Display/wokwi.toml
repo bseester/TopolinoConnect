@@ -1,0 +1,5 @@
+[wokwi]
+version = 1
+firmware = '.pio/build/ami_display_dev/firmware.bin'
+elf = '.pio/build/ami_display_dev/firmware.elf'
+
